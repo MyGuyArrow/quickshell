@@ -93,9 +93,65 @@ PanelWindow {
 
     readonly property string hhmm: Qt.formatTime(clock.date, "hh:mm")
 
+    // World clock. QML's JavaScript has no time zones, so each is UTC plus an
+    // offset: Dubai and India keep none of daylight saving, and the UK is on BST
+    // from 01:00 UTC on the last Sunday of March to the last Sunday of October.
+    // Checked against the time-zone database every 15 minutes over 2026-2030.
+    function ukOffset(d) {
+        var y = d.getUTCFullYear()
+        function lastSunday(m) { var t = new Date(Date.UTC(y, m + 1, 0, 1)); return t.getTime() - t.getUTCDay() * 86400000 }
+        return d.getTime() >= lastSunday(2) && d.getTime() < lastSunday(9) ? 60 : 0
+    }
+    function zoneTime(d, offsetMin) {
+        var z = new Date(d.getTime() + offsetMin * 60000)
+        return ("0" + z.getUTCHours()).slice(-2) + ":" + ("0" + z.getUTCMinutes()).slice(-2)
+    }
+    readonly property var worldClocks: [
+        { city: "UK", time: zoneTime(clock.date, ukOffset(clock.date)) },
+        { city: "Dubai", time: zoneTime(clock.date, 240) },
+        { city: "India", time: zoneTime(clock.date, 330) }
+    ]
+
     property var player: Mpris.players.values.length > 0 ? Mpris.players.values[0] : null
     property var sink: Pipewire.defaultAudioSink
     property var battery: UPower.displayDevice
+    // Bluetooth keyboards, mice and headsets. UPower also carries the batteries
+    // a keyboard reports over HID (the Keychron), which BlueZ never sees.
+    readonly property var peripherals: UPower.devices.values.filter(function(d) { return !d.isLaptopBattery && d.type !== UPowerDeviceType.LinePower && d.isPresent })
+
+    // AirPods, through the librepods daemon (librepods-airpods-guard runs it while
+    // they are connected). It writes its state to status.json and removes the file
+    // when it stops; changes go back through librepods-ctl. The same contract the
+    // omapods bar plugin reads. noise_mode: 0 off, 1 ANC, 2 transparency, 3 adaptive.
+    property var pods: ({})
+    readonly property bool podsOn: pods.connected === true
+    readonly property var podModes: {
+        if (!pods.supports_noise_control) return []
+        var m = []
+        if (pods.supports_noise_off) m.push({ value: "0", label: "Off" })
+        m.push({ value: "2", label: "Transparency" })
+        if (pods.supports_adaptive) m.push({ value: "3", label: "Adaptive" })
+        m.push({ value: "1", label: "Noise Cancellation" })
+        return m
+    }
+    function podsCtl(verb) { root.run([Quickshell.env("HOME") + "/.local/bin/librepods-ctl", verb]) }
+    function podLevel(p) { return p && p.available ? p.level + "%" : "—" }
+    readonly property string podsSummary: "L " + podLevel(pods.left) + " · R " + podLevel(pods.right) + " · Case " + podLevel(pods["case"])
+    FileView {
+        id: podsFile
+        path: Quickshell.env("HOME") + "/.local/state/librepods/status.json"
+        watchChanges: true
+        printErrors: false
+        onLoaded: { try { root.pods = JSON.parse(text()) } catch (e) { root.pods = ({}) } }
+        onLoadFailed: root.pods = ({})
+        onFileChanged: reload()
+    }
+    // ponytail: a deleted file may not be re-watched when the daemon writes it
+    // again, so look again every 5 s while the AirPods read as absent.
+    Timer { interval: 5000; repeat: true; running: !root.podsOn; onTriggered: podsFile.reload() }
+    // The slider reports every pixel of a drag; send only where it comes to rest.
+    property int podsAdaptive: 0
+    Timer { id: podsAdaptiveSend; interval: 300; onTriggered: root.podsCtl("adaptive:" + root.podsAdaptive) }
     property var bt: Bluetooth.defaultAdapter
 
 
@@ -116,6 +172,11 @@ PanelWindow {
 
     anchors { top: true; left: true; right: true }
 
+    // The main display: the Acer on HDMI when plugged in, else the first screen.
+    screen: Quickshell.screens.find(function(s) { return s.name === "HDMI-A-1" }) || Quickshell.screens[0]
+    // A layer surface whose output disappears is never brought back, and the Acer
+    // drops off HDMI now and then: rebuild the window whenever a screen comes or goes.
+    Connections { target: Quickshell; function onScreensChanged() { Quickshell.reload(true) } }
     implicitHeight: 760
     color: "transparent"
     // Hidden mode keeps the surface (and its input mask) so hovering where the
@@ -353,6 +414,7 @@ PanelWindow {
         // Why the machine is being kept awake, if it is.
         function awake(): string { return "inhibit=" + (root.stayAwake || root.autoAwake) + " media=" + root.mediaPlaying + " meet=" + root.meetOpen + " manual=" + root.stayAwake }
         function clocknow(): string { return root.hhmm + " sys=" + Qt.formatDateTime(new Date(), "hh:mm:ss") }
+        function worldclock(): string { return root.worldClocks.map(function(c) { return c.city + "=" + c.time }).join(" ") }
         function mic(): string { return "voice=" + (root.voice || "-") + " peak=" + micPeak.peak.toFixed(4) + " level=" + root.micLevel.toFixed(2) + " floor=" + root.micFloor.toFixed(1) + "dB" }
         // Preview the voice pill without dictating: level 0..1, or -1 to stop.
         function voicetest(level: real): void { root.micTest = level; root.voice = level >= 0 ? "recording" : "" }
@@ -368,7 +430,7 @@ PanelWindow {
     // ---- probes -----------------------------------------------------------
     Process {
         id: brightnessProbe
-        command: ["brightnessctl", "-m", "-d", "intel_backlight"]
+        command: ["brightnessctl", "-m", "-c", "backlight"]
         stdout: SplitParser { onRead: function(line) { var f = line.split(","); if (f.length > 3) root.brightness = parseInt(f[3]) || 0 } }
     }
     Process {
@@ -973,6 +1035,19 @@ PanelWindow {
             }
         }
         MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; z: -1; onClicked: mod.clicked() }
+    }
+
+    // A clock hand pinned at its parent's centre, pointing up at angle 0.
+    component ClockHand: Rectangle {
+        id: hand
+        property real length: 10
+        property real angle: 0
+        width: 2; height: length; radius: width / 2
+        color: root.text1
+        antialiasing: true
+        x: (parent.width - width) / 2
+        y: parent.height / 2 - length
+        transform: Rotation { origin.x: hand.width / 2; origin.y: hand.length; angle: hand.angle }
     }
 
     // The macOS state circle: filled accent when on.
@@ -1619,7 +1694,7 @@ PanelWindow {
                          : (root.sink && root.sink.audio ? root.sink.audio.volume : 0)
                     onMoved: function(v) {
                         if (root.osd === "volume" && root.sink) root.sink.audio.volume = v
-                        else if (root.osd === "brightness") root.run(["brightnessctl", "-q", "-d", "intel_backlight", "set", Math.round(v * 100) + "%"])
+                        else if (root.osd === "brightness") root.run(["brightnessctl", "-q", "-c", "backlight", "set", Math.round(v * 100) + "%"])
                         osdTimer.restart()
                     }
                 }
@@ -1750,6 +1825,53 @@ PanelWindow {
                                 visible: root.wx.hi !== ""
                                 Text { text: "H " + root.wx.hi + "\u00b0"; color: root.text2; font.family: root.fam; font.pixelSize: 10 }
                                 Text { text: "L " + root.wx.lo + "\u00b0"; color: root.text2; font.family: root.fam; font.pixelSize: 10 }
+                            }
+                        }
+                    }
+                }
+
+                // ---- WORLD CLOCK ----
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.centrePage === "calendar"
+                    spacing: 10
+                    Repeater {
+                        model: root.worldClocks
+                        Module {
+                            required property var modelData
+                            readonly property var hm: modelData.time.split(":")
+                            Layout.fillWidth: true
+                            implicitHeight: 60
+                            radius: 18
+                            hoverable: false
+                            RowLayout {
+                                anchors { fill: parent; leftMargin: 9; rightMargin: 6 }
+                                spacing: 7
+                                Rectangle {
+                                    id: face
+                                    implicitWidth: 34; implicitHeight: 34; radius: 17
+                                    color: "transparent"
+                                    border.width: 1; border.color: root.a(root.text1, 0.3)
+                                    Repeater {   // ticks at 12, 3, 6 and 9
+                                        model: 4
+                                        Rectangle {
+                                            required property int index
+                                            width: 1.5; height: 4; radius: 1
+                                            color: root.a(root.text1, 0.5)
+                                            x: (face.width - width) / 2; y: 3
+                                            transform: Rotation { origin.x: 0.75; origin.y: face.height / 2 - 3; angle: index * 90 }
+                                        }
+                                    }
+                                    ClockHand { length: 8.5; width: 2.5; angle: (Number(hm[0]) % 12 + Number(hm[1]) / 60) * 30 }
+                                    ClockHand { length: 13; width: 1.5; angle: Number(hm[1]) * 6 }
+                                    Rectangle { width: 4; height: 4; radius: 2; color: root.accent; anchors.centerIn: parent }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Text { Layout.fillWidth: true; text: modelData.city; color: root.text1; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                                    Text { text: modelData.time; color: root.text2; font.family: root.fam; font.pixelSize: 10 }
+                                }
                             }
                         }
                     }
@@ -1981,6 +2103,31 @@ PanelWindow {
                 }
             }
 
+            Row_ {
+                visible: root.page === ""
+                chevron: true
+                icon: root.battery && root.battery.state === UPowerDeviceState.Charging ? root.ic.batteryChg : root.ic.battery
+                on: root.battery !== null && root.battery.state === UPowerDeviceState.Charging
+                label: root.battery ? Math.round(root.battery.percentage * 100) + "% battery" : "Battery"
+                sub: {
+                    if (!root.battery) return "No battery"
+                    if (root.battery.state === UPowerDeviceState.Charging) return "Charging"
+                    if (root.battery.state === UPowerDeviceState.PendingCharge || root.battery.state === UPowerDeviceState.FullyCharged) return "On power"
+                    var s = root.battery.timeToEmpty
+                    return s > 0 ? Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m left" : "On battery"
+                }
+                onClicked: root.go("power")
+            }
+
+            Row_ {
+                visible: root.page === "" && root.podsOn
+                chevron: true
+                icon: root.ic.headphones
+                label: root.pods.device_name || "AirPods"
+                sub: root.podsSummary
+                onClicked: root.go("airpods")
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 visible: root.page === ""
@@ -2060,28 +2207,12 @@ PanelWindow {
                 }
             }
 
-            Row_ {
-                visible: root.page === ""
-                chevron: true
-                icon: root.battery && root.battery.state === UPowerDeviceState.Charging ? root.ic.batteryChg : root.ic.battery
-                on: root.battery !== null && root.battery.state === UPowerDeviceState.Charging
-                label: root.battery ? Math.round(root.battery.percentage * 100) + "% battery" : "Battery"
-                sub: {
-                    if (!root.battery) return "No battery"
-                    if (root.battery.state === UPowerDeviceState.Charging) return "Charging"
-                    if (root.battery.state === UPowerDeviceState.PendingCharge || root.battery.state === UPowerDeviceState.FullyCharged) return "On power"
-                    var s = root.battery.timeToEmpty
-                    return s > 0 ? Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m left" : "On battery"
-                }
-                onClicked: root.go("power")
-            }
-
             SliderTile {
                 visible: root.page === ""
                 label: "Display"; icon: root.ic.sun
                 value: root.brightness / 100
                 trailing: root.brightness + "%"
-                onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-d", "intel_backlight", "set", root.brightness + "%"]) }
+                onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-c", "backlight", "set", root.brightness + "%"]) }
             }
             SliderTile {
                 visible: root.page === ""
@@ -2210,6 +2341,98 @@ PanelWindow {
                 label: root.battery ? Math.round(root.battery.percentage * 100) + "%" : ""
                 sub: root.battery && root.battery.state === UPowerDeviceState.Charging ? "Charging" : (root.chargeLimit > 0 ? "Charge limit " + root.chargeLimit + "%" : "On power")
             }
+            Section { visible: root.page === "power" && (root.peripherals.length > 0 || root.podsOn); text: "DEVICES" }
+            Row_ {
+                visible: root.page === "power" && root.podsOn
+                chevron: true
+                icon: root.ic.headphones
+                label: root.pods.device_name || "AirPods"
+                sub: root.podsSummary
+                onClicked: root.go("airpods")
+            }
+            Repeater {
+                model: root.page === "power" ? root.peripherals : []
+                Row_ {
+                    required property var modelData
+                    hoverable: false
+                    icon: modelData.type === UPowerDeviceType.Keyboard ? root.ic.keyboard
+                        : modelData.type === UPowerDeviceType.Headset || modelData.type === UPowerDeviceType.Headphones ? root.ic.headphones
+                        : root.ic.bt
+                    on: modelData.state === UPowerDeviceState.Charging
+                    label: modelData.model || "Device"
+                    trailing: Math.round(modelData.percentage * 100) + "%"
+                }
+            }
+
+            // ---- AIRPODS ----
+            PageHeader { visible: root.page === "airpods"; title: root.pods.model_name || "AirPods" }
+            RowLayout {
+                visible: root.page === "airpods"
+                Layout.fillWidth: true
+                spacing: 10
+                Repeater {
+                    model: root.page === "airpods" ? [["Left", root.pods.left], ["Right", root.pods.right], ["Case", root.pods["case"]]] : []
+                    SquareTile {
+                        required property var modelData
+                        readonly property var p: modelData[1]
+                        Layout.fillWidth: true
+                        implicitHeight: 70
+                        icon: p && p.charging ? root.ic.batteryChg : root.ic.battery
+                        on: p !== undefined && p.charging === true
+                        label: root.podLevel(p)
+                        sub: modelData[0] + (p && p.in_ear ? " · in ear" : "")
+                    }
+                }
+            }
+            Section { visible: root.page === "airpods" && root.podModes.length > 0; text: "LISTENING MODE" }
+            Chips {
+                visible: root.page === "airpods" && root.podModes.length > 0
+                model: root.podModes
+                current: String(root.pods.noise_mode)
+                onPicked: function(v) { root.podsCtl(["noise:off", "noise:anc", "noise:transparency", "noise:adaptive"][Number(v)]) }
+            }
+            SliderTile {
+                visible: root.page === "airpods" && root.pods.noise_mode === 3
+                label: "Adaptive level"; icon: root.ic.headphones
+                value: (root.pods.adaptive_noise_level || 0) / 100
+                trailing: (root.pods.adaptive_noise_level || 0) + "%"
+                onMoved: function(v) { root.podsAdaptive = Math.round(v * 100); podsAdaptiveSend.restart() }
+            }
+            Row_ {
+                // airpods-spatial.service (~/.config/systemd/user) runs the HRTF filter as its own sink.
+                readonly property bool spatial: root.sink !== null && root.sink.name === "effect_input.airpods_spatial"
+                visible: root.page === "airpods"
+                icon: root.ic.headphones
+                on: spatial
+                label: "Spatial Audio"
+                sub: "Fixed, no head tracking"
+                onClicked: root.run(["sh", "-c", spatial
+                    ? "pactl set-default-sink bluez_output.CC_22_FE_57_7E_CB.1; systemctl --user disable --now airpods-spatial.service"
+                    : "systemctl --user enable --now airpods-spatial.service && for i in $(seq 25); do pactl set-default-sink effect_input.airpods_spatial 2>/dev/null && exit 0; sleep 0.2; done; exit 1"])
+            }
+            Row_ {
+                visible: root.page === "airpods" && root.pods.supports_conversational_awareness === true
+                icon: root.ic.headphones
+                on: root.pods.conversational_awareness === true
+                label: "Conversation Awareness"
+                sub: "Lowers media when you start speaking"
+                onClicked: root.podsCtl(root.pods.conversational_awareness ? "ca:off" : "ca:on")
+            }
+            Row_ {
+                visible: root.page === "airpods" && root.pods.supports_one_bud_anc === true
+                icon: root.ic.headphones
+                on: root.pods.one_bud_anc_mode === true
+                label: "Noise Control with One AirPod"
+                sub: "Keep the listening mode with one in"
+                onClicked: root.podsCtl(root.pods.one_bud_anc_mode ? "onebud:off" : "onebud:on")
+            }
+            Section { visible: root.page === "airpods"; text: "PAUSE MEDIA WHEN" }
+            Chips {
+                visible: root.page === "airpods"
+                model: [{ value: "0", label: "One is out" }, { value: "1", label: "Both are out" }, { value: "2", label: "Never" }]
+                current: String(root.pods.ear_detection_behavior)
+                onPicked: function(v) { root.podsCtl(["ear:one", "ear:both", "ear:off"][Number(v)]) }
+            }
 
             // ---- FANS ----
             PageHeader { visible: root.page === "fans"; title: "Fans" }
@@ -2286,7 +2509,7 @@ PanelWindow {
                 label: "Brightness"; icon: root.ic.sun
                 value: root.brightness / 100
                 trailing: root.brightness + "%"
-                onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-d", "intel_backlight", "set", root.brightness + "%"]) }
+                onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-c", "backlight", "set", root.brightness + "%"]) }
             }
             Section { visible: root.page === "display"; text: "REFRESH RATE · " + root.monitorName }
             Chips {
