@@ -35,7 +35,8 @@ qs ipc call island osd …
 
 | | |
 |---|---|
-| `shell.qml` | the island |
+| `shell.qml` | picks the screen and builds the island on it |
+| `Island.qml` | the island |
 | `Calendar.qml`, `RoundedImage.qml` | components |
 | `PRODUCT.md`, `DESIGN.md` | what it is for and the design system |
 | `test-island.py` | end-to-end checks against the running island |
