@@ -576,28 +576,73 @@ PanelWindow {
                     out.push({ inUse: f[0].trim() === "*", ssid: f[1], signal: parseInt(f[2]) || 0, secure: (f[3] || "").trim() !== "" })
                 })
                 root.networks = out
+                root.wifiSettle()
             }
         }
     }
+    // The Wi-Fi action in flight, the same way Bluetooth shows one: the row says
+    // what it is doing from the click, keeps saying it until the network list
+    // agrees, and a failure says why for a few seconds. nmcli runs one action at
+    // a time and reports only through its exit code and its own error text.
+    property var wifiPending: null        // { verb: "connect" | "disconnect", ssid, pass, at, failed, needsPass, settling }
     Process {
         id: wifiConnect
-        property string ssid: ""
-        onExited: function(code) {
-            root.askPassFor = code !== 0 ? wifiConnect.ssid : ""
-            wifiProbe.running = true; wifiListProbe.running = true
-        }
+        stdout: StdioCollector { onStreamFinished: root.wifiDone(text) }
+    }
+    function wifiRun(args) {
+        // Errors go to stdout and the exit code is printed last, so one handler sees both.
+        wifiConnect.command = ["bash", "-c", args + " 2>&1; echo \"EXIT:$?\""].concat(Array.prototype.slice.call(arguments, 1))
+        wifiConnect.running = true
     }
     function connectWifi(ssid, pass) {
-        wifiConnect.ssid = ssid
-        wifiConnect.command = pass ? ["nmcli", "dev", "wifi", "connect", ssid, "password", pass] : ["nmcli", "dev", "wifi", "connect", ssid]
-        wifiConnect.running = true
+        if (wifiConnect.running) return
+        root.wifiPending = { verb: "connect", ssid: ssid, pass: pass !== "", at: Date.now(), failed: false, needsPass: false, settling: false }
+        if (pass) root.wifiRun("nmcli -w 30 dev wifi connect \"$1\" password \"$2\"", "_", ssid, pass)
+        else root.wifiRun("nmcli -w 30 dev wifi connect \"$1\"", "_", ssid)
     }
     // The connected row is always the active network, so drop the device: unlike `con down`
     // that also stops NetworkManager autoconnecting straight back to it.
-    function disconnectWifi() {
-        wifiConnect.ssid = ""            // a failure here must not open the password prompt
-        wifiConnect.command = ["bash", "-c", "nmcli -t -f DEVICE,TYPE dev status | awk -F: '$2==\"wifi\"{print $1}' | head -1 | xargs -r nmcli dev disconnect"]
-        wifiConnect.running = true
+    function disconnectWifi(ssid) {
+        if (wifiConnect.running) return
+        root.wifiPending = { verb: "disconnect", ssid: ssid, pass: false, at: Date.now(), failed: false, needsPass: false, settling: false }
+        root.wifiRun("nmcli -t -f DEVICE,TYPE dev status | awk -F: '$2==\"wifi\"{print $1}' | head -1 | xargs -r nmcli dev disconnect")
+    }
+    function wifiDone(out) {
+        var m = out.match(/EXIT:(\d+)\s*$/), code = m ? parseInt(m[1]) : 1
+        var p = root.wifiPending
+        wifiProbe.running = true; wifiListProbe.running = true
+        if (!p) return
+        if (code === 0) { root.askPassFor = ""; root.wifiPending = Object.assign({}, p, { settling: true, at: Date.now() }); return }
+        // Only a missing or refused key asks for a password; out of range or a
+        // dropped association does not.
+        var needsPass = p.verb === "connect" && /secret|psk|password|key-mgmt/i.test(out)
+        root.askPassFor = needsPass ? p.ssid : ""
+        root.wifiPending = Object.assign({}, p, { failed: true, needsPass: needsPass, at: Date.now() })
+    }
+    // A finished action stays on screen until the list shows its result.
+    function wifiSettle() {
+        var p = root.wifiPending
+        if (!p || !p.settling) return
+        var on = root.networks.some(function(n) { return n.inUse && n.ssid === p.ssid })
+        if (p.verb === "connect" ? on : !on) root.wifiPending = null
+    }
+    Timer {
+        interval: 500; repeat: true
+        running: root.wifiPending !== null
+        onTriggered: {
+            var p = root.wifiPending, age = Date.now() - p.at
+            if (p.failed && age > 4000 && !(p.needsPass && root.askPassFor === p.ssid)) root.wifiPending = null
+            else if (p.settling && age > 10000) root.wifiPending = null
+            else if (p.settling && !wifiListProbe.running) wifiListProbe.running = true
+        }
+    }
+    function wifiView(n) {
+        var p = root.wifiPending, mine = p !== null && p.ssid === n.ssid
+        var arrived = mine && p.verb === "connect" && p.settling && n.inUse
+        if (mine && !p.failed && !arrived) return { busy: true, failed: false, sub: p.verb === "connect" ? "Connecting…" : "Disconnecting…" }
+        if (mine && p.failed) return { busy: false, failed: !p.needsPass || p.pass,
+            sub: p.verb === "disconnect" ? "Couldn't disconnect" : p.needsPass ? (p.pass ? "Wrong password" : "Password needed") : "Couldn't join" }
+        return { busy: false, failed: false, sub: n.inUse ? "Connected · " + n.signal + "%" : "" }
     }
     Timer { interval: 8000; running: root.page === "wifi"; repeat: true; onTriggered: wifiListProbe.running = true }
 
@@ -2461,14 +2506,17 @@ PanelWindow {
                 model: root.pageShown === "wifi" ? root.networks.filter(function(n) { return n.inUse }) : []
                 Row_ {
                     required property var modelData
+                    readonly property var view: root.wifiView(modelData)
                     icon: modelData.secure ? root.ic.lock : root.ic.wifi
                     label: modelData.ssid
-                    sub: "Connected · " + modelData.signal + "%"
+                    sub: view.sub
+                    alert: view.failed
+                    busy: view.busy
                     on: true
-                    showCheck: !hover
-                    trailing: hover ? "Disconnect" : ""
+                    showCheck: !hover && !view.busy
+                    trailing: hover && !view.busy ? "Disconnect" : ""
                     action: true
-                    onClicked: root.disconnectWifi()
+                    onClicked: if (!view.busy) root.disconnectWifi(modelData.ssid)
                 }
             }
             Section { visible: root.pageShown === "wifi" && root.networks.some(function(n) { return !n.inUse }); text: "OTHER NETWORKS" }
@@ -2476,8 +2524,12 @@ PanelWindow {
                 model: root.pageShown === "wifi" ? root.networks.filter(function(n) { return !n.inUse }) : []
                 Row_ {
                     required property var modelData
+                    readonly property var view: root.wifiView(modelData)
                     icon: modelData.secure ? root.ic.lock : root.ic.wifi
                     label: modelData.ssid
+                    sub: view.sub
+                    alert: view.failed
+                    busy: view.busy
                     trailing: modelData.signal + "%"
                     onClicked: root.connectWifi(modelData.ssid, "")
                 }
