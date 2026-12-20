@@ -35,6 +35,11 @@ PanelWindow {
     readonly property bool voiceShown: voice !== "" && !centreOpen
     // Sized symmetrically about the clock, so the time sits at true screen centre
     // however wide the workspaces or the tray happen to be.
+    // A notification is as wide as its text, never narrower than the clock pill
+    // and never past the middle half of the screen (a 25% margin either side);
+    // beyond that the body is cut off. The 20 is notifRow's side margins.
+    readonly property real notifMaxWidth: width * 0.5
+    readonly property real notifWidth: Math.max(pillWidth, Math.min(notifMaxWidth, notifRow.implicitWidth + 20))
     readonly property real pillWidth: clockRow.implicitWidth + 2 * (Math.max(wsRow.implicitWidth, trayRow.implicitWidth) + 14) + 30
     property var notifs: []                   // live notifications, newest first; [0] is the one on screen
     readonly property var notif: notifs.length > 0 ? notifs[0] : null
@@ -1539,14 +1544,15 @@ PanelWindow {
     component NotifIcon: Rectangle {
         id: ni
         readonly property string glyph: root.notif && root.notif.hints ? String(root.notif.hints["omarchy-glyph"] || "") : ""
-        width: 44; height: 44; radius: 12; color: root.circleOff
+        // A circle inside the 40px pill, the same size as the media dot's art.
+        width: 28; height: 28; radius: 14; color: root.circleOff
         RoundedImage { id: niImg; anchors.fill: parent; cornerRadius: ni.radius; source: root.notifIconUrl }
         Glyph {
             anchors.centerIn: parent
             visible: niImg.status !== Image.Ready
             text: ni.glyph !== "" ? ni.glyph : root.ic.bell
             color: root.pillText
-            font.pixelSize: 20
+            font.pixelSize: 14
         }
     }
 
@@ -1729,13 +1735,13 @@ PanelWindow {
             property real wTo: root.centreOpen ? 344
                  : root.voiceShown ? 230
                  : root.osd !== "" ? 330
-                 : root.notif !== null ? 460
+                 : root.notif !== null ? root.notifWidth
                  : root.pillWidth
 
             property real hTo: root.centreOpen ? centreCol.implicitHeight + 28
                   : root.voiceShown ? 78
                   : root.osd !== "" ? 58
-                  : root.notif !== null ? 76
+                  : root.notif !== null ? 40
                   : 40
 
             // Corners: 28 open, a full capsule closed. The cap springs; the
@@ -1948,40 +1954,46 @@ PanelWindow {
             // NOTIFICATION (black pill). Outranks the media pill; the OSD outranks it.
             RowLayout {
                 id: notifRow
-                anchors { fill: parent; leftMargin: 14; rightMargin: 16 }
+                anchors { fill: parent; leftMargin: 6; rightMargin: 14 }
                 property bool shown: root.notif !== null && root.osd === "" && !root.centreOpen && !root.voiceShown
                 property real fade: shown ? 1 : 0
                 FadeBehavior on fade { }
                 opacity: fade; visible: fade > 0; enabled: shown
-                spacing: 12
+                spacing: 10
 
                 NotifIcon { }
 
-                ColumnLayout {
+                // One line at the pill's own height: the title, then the body. The pill
+                // grows to fit (notifWidth); at its widest the title may take 55% of the
+                // line, so some body always shows. The whole text stays in the centre
+                // panel's notification list.
+                RowLayout {
+                    id: notifLine
                     Layout.fillWidth: true
-                    spacing: 1
+                    spacing: 8
                     Text {
-                        Layout.fillWidth: true
+                        // From the widest line, not this one: a cap tied to the line's own
+                        // width would feed back into the pill's width.
+                        Layout.maximumWidth: (root.notifMaxWidth - 20 - 28 - 10) * 0.55
                         text: root.notif ? (root.notif.summary || root.notif.appName || "Notification") : ""
                         color: root.notif && root.notif.urgency === NotificationUrgency.Critical ? root.danger : root.pillText
-                        font.family: root.fam; font.pixelSize: 14; font.weight: Font.DemiBold
-                        textFormat: Text.PlainText; elide: Text.ElideRight
+                        font.family: root.fam; font.pixelSize: 13; font.weight: Font.DemiBold
+                        textFormat: Text.PlainText; elide: Text.ElideRight; maximumLineCount: 1
                     }
                     Text {
                         Layout.fillWidth: true
                         visible: text !== ""
-                        text: root.notifBody
+                        text: root.notifBody.replace(/\s*\n\s*/g, " ")
                         color: root.pillDim
                         font.family: root.fam; font.pixelSize: 12
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                        textFormat: Text.PlainText; elide: Text.ElideRight; maximumLineCount: 1
                     }
                 }
 
                 // How many are still queued behind this one.
                 Rectangle {
                     visible: root.notifs.length > 1
-                    implicitWidth: 24; implicitHeight: 24; radius: 12
+                    implicitWidth: 22; implicitHeight: 22; radius: 11
                     color: root.a(root.pillText, 0.14)
                     Text {
                         anchors.centerIn: parent

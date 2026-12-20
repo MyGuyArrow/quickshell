@@ -201,7 +201,7 @@ One `PanelWindow` anchored top/left/right, 760px tall, transparent, with the inp
 - **Pill:** `idleRow.implicitWidth + 30` wide, 40px tall, 15px side padding, 10px item spacing.
 - **OSD:** 330 x 58.
 - **Media notify:** 320 x 76, on the LEFT island.
-- **Notification:** 460 x 76, on the CENTRE island, same shell as the media notify.
+- **Notification:** 40px tall, the collapsed pill's own height, on the CENTRE island, and as wide as its text: never narrower than the clock pill, never wider than half the screen (a 25% margin either side; the side dots sit just outside it). A 28px icon circle, then one line of title (13/600) and body (12/400, `pillDim`); at full width the title takes at most 55% of the line and the body is cut off. The full text is in the centre panel's notification list.
 - **Dots:** 40 x 40 each, `radius: height / 2`.
 - **Media panel:** 320 wide, height follows `mediaCol.implicitHeight + 28`.
 - **Centre panel:** 320 wide, height follows `centreCol.implicitHeight + 28`.
