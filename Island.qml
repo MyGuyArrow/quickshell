@@ -566,7 +566,10 @@ PanelWindow {
     property bool hoverOpened: false     // control centre was opened by hover, not by a keybind
     Process {
         id: wifiListProbe
-        command: ["bash", "-c", "nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi | awk -F: '$2!=\"\"' | sort -t: -k3 -nr | awk -F: '!seen[$2]++' | head -8"]
+        // One network can come from several access points (two bands, a mesh). Sort
+        // the one in use first, then by signal, so dropping repeated names keeps
+        // the entry that is connected rather than the strongest one.
+        command: ["bash", "-c", "nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi | awk -F: '$2!=\"\"' | sort -t: -k1,1r -k3,3nr | awk -F: '!seen[$2]++' | head -8"]
         stdout: StdioCollector {
             onStreamFinished: {
                 var out = []
@@ -2499,6 +2502,7 @@ PanelWindow {
             Row_ {
                 visible: root.pageShown === "wifi"
                 icon: root.wifiOn ? root.ic.wifi : root.ic.wifiOff; label: "Wi‑Fi"; on: root.wifiOn; trailing: root.wifiOn ? "On" : "Off"
+                sub: root.wifiOn ? (root.ssid !== "" ? root.ssid : "Not connected") : ""
                 onClicked: { root.run(["nmcli", "radio", "wifi", root.wifiOn ? "off" : "on"]); root.wifiOn = !root.wifiOn; wifiProbe.running = true }
             }
             Section { visible: root.pageShown === "wifi" && root.networks.some(function(n) { return n.inUse }); text: "CONNECTED" }
