@@ -137,7 +137,7 @@ One text face (SF Pro Text) and one glyph face (JetBrainsMono Nerd Font, Materia
 - Palette taken wholesale from the Omarchy theme (`accent`, background tiers, foreground tiers, `muted`, `red`); the shell owns only alphas and the pill greys.
 - State is shown in the icon circle (accent fill), never by tinting the tile.
 - Glyphs are Material codepoints from the Nerd Font, written as `\u{...}` escapes in the `root.ic` map and centred on their ink, not their advance box.
-- One motion grammar: 240ms OutCubic for the island's size, 160ms colour, 120ms press scale.
+- One motion grammar: the island's size and corners ride per-frame springs (`SpringTo`: 0.4 s response, 0.8 damping opening, 1.0 closing so nothing dips below the dot); content cross-fades (180 ms in after a 40 ms beat, 90 ms out); pages swap in two beats (80 ms out, then 200 ms in with a 14 px slide); 160ms colour, 120ms press scale.
 
 ## Colors
 
@@ -303,7 +303,8 @@ One text field (Wi‑Fi password): 40px, `radius: 14`, `tile` fill, 12px text in
 - **Do** add glyphs to `root.ic` as `\u{...}` Material codepoints and draw them with `Glyph`, which centres on ink.
 - **Do** keep the 12/600 label + 10/400 sub pair for any new tile or row.
 - **Do** use `Module` for anything glass and `Row_` for anything in a list; both already carry edge, specular and hover.
-- **Do** keep new island states inside that island's width/height/radius ternaries so the 240ms OutCubic growth covers them.
+- **Do** keep new island states inside that island's `wTo` / `hTo` ternaries so the size springs cover them, and switch content with the `shown` / `fade` / `FadeBehavior` pattern, never a bare `visible:`.
+- **Do** gate anything drawn on a page with `pageShown` / `centrePageShown`, not `page` / `centrePage`, so the old page survives its fade-out; timers, probes and buttons stay on the live page.
 - **Do** put state on a dot in its ring, never as a second mark beside the core.
 - **Do** mask each island into the window `mask` region separately; the Row's own bounding box would swallow clicks in the empty space beside an open panel.
 - **Do** route anything that must re-theme through `applyTheme()`; the `island theme` IPC and the open-control reload already call it.
@@ -316,4 +317,5 @@ One text field (Wi‑Fi password): 40px, `radius: 14`, `tile` fill, 12px text in
 - **Don't** make the collapsed pill, OSD or media notify glass; they stay `pill` black under every theme.
 - **Don't** put a status dot or any second colour signal in the centre pill; the workspace dots are its only colour.
 - **Don't** let a displayed value be written only by an animation. A layer surface stops animating while the screen sleeps, and the clock read eleven minutes behind until the digit was bound to the time with the roll as decoration over it.
+- **Don't** use Qt's `SpringAnimation`: it steps every 16 ms, so it moves 62 times a second on the 240 Hz panel (measured 20 December 2026). Use `SpringTo`, which steps on every frame.
 - **Don't** introduce a second text face or SF Pro Display; every string is SF Pro Text and every icon is a Nerd Font Material glyph.

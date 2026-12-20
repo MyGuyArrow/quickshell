@@ -805,18 +805,63 @@ PanelWindow {
         ]
     }
 
+    // ---- motion ----
+    // Sizes ride springs (SpringTo, below); content and pages cross-fade.
+    readonly property real springResponse: 0.4   // seconds: period of the undamped spring
+    readonly property real springDamping: 0.8    // 1 settles with no overshoot; 0.8 overshoots about 1.5%
+    readonly property int fadeIn: 180
+    readonly property int fadeOut: 90
+    readonly property int fadeDelay: 40          // content waits for the shape to start growing
+    readonly property int pageOut: 80
+    readonly property int pageIn: 200
+
+    // Pages swap in two beats: the old page fades out, then the new one slides
+    // in from the side it lives on. What is drawn follows pageShown, which
+    // trails page by the fade-out, so the old page is never torn down mid-fade.
+    property string pageShown: ""
+    property string centrePageShown: "calendar"
+    property real pageDir: 1
+    property real centrePageDir: 1
+    onPageChanged: {
+        pageDir = page === "" ? -1 : 1
+        if (hwCol.fade < 0.05) { pageSwap.stop(); pageShown = page; hwCol.pageAlpha = 1; hwSlide.x = 0 }
+        else if (hwOpen) pageSwap.restart()
+        // closing: hwCol.onFadeChanged catches up once the panel has faded out
+    }
+    onCentrePageChanged: {
+        centrePageDir = centrePage === "calendar" ? -1 : 1
+        if (centreCol.fade < 0.05) { centrePageSwap.stop(); centrePageShown = centrePage; centreCol.pageAlpha = 1; centreSlide.x = 0 }
+        else if (centreOpen) centrePageSwap.restart()
+    }
+    SequentialAnimation {
+        id: pageSwap
+        NumberAnimation { target: hwCol; property: "pageAlpha"; to: 0; duration: root.pageOut; easing.type: Easing.InQuad }
+        ScriptAction { script: { root.pageShown = root.page; hwSlide.x = 14 * root.pageDir } }
+        ParallelAnimation {
+            NumberAnimation { target: hwCol; property: "pageAlpha"; to: 1; duration: root.pageIn; easing.type: Easing.OutCubic }
+            NumberAnimation { target: hwSlide; property: "x"; to: 0; duration: root.pageIn + 60; easing.type: Easing.OutCubic }
+        }
+    }
+    SequentialAnimation {
+        id: centrePageSwap
+        NumberAnimation { target: centreCol; property: "pageAlpha"; to: 0; duration: root.pageOut; easing.type: Easing.InQuad }
+        ScriptAction { script: { root.centrePageShown = root.centrePage; centreSlide.x = 14 * root.centrePageDir } }
+        ParallelAnimation {
+            NumberAnimation { target: centreCol; property: "pageAlpha"; to: 1; duration: root.pageIn; easing.type: Easing.OutCubic }
+            NumberAnimation { target: centreSlide; property: "x"; to: 0; duration: root.pageIn + 60; easing.type: Easing.OutCubic }
+        }
+    }
+
     property bool revealed: false
     readonly property bool shownTarget: !hiddenMode || revealed
     onShownTargetChanged: {
-        showAnim.stop(); hideAnim.stop()
-        if (shownTarget) showAnim.start(); else hideAnim.start()
+        showSx.settle(); showSy.settle(); hideAnim.stop()
+        if (shownTarget) { showSx.kick(); showSy.kick() } else hideAnim.start()
         glowAnim.restart()
     }
-    ParallelAnimation {
-        id: showAnim
-        SpringAnimation { target: islandRow; property: "sx"; to: 1; spring: 5; damping: 0.32; epsilon: 0.002 }
-        SpringAnimation { target: islandRow; property: "sy"; to: 1; spring: 3; damping: 0.24; epsilon: 0.002 }
-    }
+    // Height looser than width, so it stretches and overshoots as it pours out.
+    SpringTo { id: showSx; target: islandRow; prop: "sx"; to: 1; follow: false; response: 0.42; dampingRatio: 0.55; epsilon: 0.001 }
+    SpringTo { id: showSy; target: islandRow; prop: "sy"; to: 1; follow: false; response: 0.5; dampingRatio: 0.42; epsilon: 0.001 }
     // Reverse water droplet: a small sag as it gathers weight, then it is drawn
     // up into the screen edge. Height drains faster than width, so the last of
     // it flattens and spreads slightly as it merges into the surface.
@@ -955,6 +1000,48 @@ PanelWindow {
             }
             layer.enabled: visible
             layer.effect: MultiEffect { blurEnabled: true; blur: 1; blurMax: 32 }
+        }
+    }
+
+    // A spring stepped on every frame. Qt's SpringAnimation advances in fixed
+    // 16 ms steps, so it moves 62 times a second however fast the screen is
+    // (measured on the 240 Hz panel, 20 December 2026). This one writes
+    // target[prop] each frame from its own position and velocity, so a new
+    // `to` mid-flight carries the motion on instead of restarting a curve.
+    component SpringTo: FrameAnimation {
+        property QtObject target
+        property string prop
+        property real to
+        property real response: root.springResponse
+        property real dampingRatio: root.springDamping
+        property real epsilon: 0.1          // settle distance, in the property's own units
+        property bool follow: true          // chase `to` whenever it changes
+        property real velocity: 0
+        property bool ready: false
+        function kick() { if (target) running = true }
+        function settle() { running = false; velocity = 0 }
+        onToChanged: if (follow && ready) running = true
+        Component.onCompleted: { if (follow && target) target[prop] = to; ready = true }
+        onTriggered: {
+            var x = target[prop]
+            var w = 2 * Math.PI / response
+            var t = Math.min(frameTime, 1 / 60)
+            var n = Math.max(1, Math.ceil(t / 0.002)), h = t / n
+            for (var i = 0; i < n; i++) {
+                velocity += (-w * w * (x - to) - 2 * dampingRatio * w * velocity) * h
+                x += velocity * h
+            }
+            if (Math.abs(x - to) < epsilon && Math.abs(velocity) < epsilon * 10) { x = to; velocity = 0; running = false }
+            target[prop] = x
+        }
+    }
+
+    // Content fades in a beat after its shape starts to grow, and out quickly.
+    component FadeBehavior: Behavior {
+        id: fb
+        SequentialAnimation {
+            PauseAnimation { duration: fb.targetValue > 0.5 ? root.fadeDelay : 0 }
+            NumberAnimation { duration: fb.targetValue > 0.5 ? root.fadeIn : root.fadeOut; easing.type: Easing.OutCubic }
         }
     }
 
@@ -1370,17 +1457,21 @@ PanelWindow {
             id: mediaIsland
             GlassRim { r: mediaIsland.radius; opacity: root.glow }
 
-            width: root.mediaOpen || root.mediaNotify ? 320 : 40
-            height: root.mediaOpen ? mediaCol.implicitHeight + 28 : root.mediaNotify ? 76 : 40
-            radius: root.mediaOpen ? 28 : height / 2
+            property real wTo: root.mediaOpen || root.mediaNotify ? 320 : 40
+            property real hTo: root.mediaOpen ? mediaCol.implicitHeight + 28 : root.mediaNotify ? 76 : 40
+            // Corners: 28 open, a full capsule closed. The cap springs; the
+            // capsule half follows the height as it springs.
+            property real rCap: 40
+            radius: Math.min(height / 2, rCap)
             color: root.mediaOpen ? root.glass : root.pill
             border.width: 1
             border.color: root.mediaOpen ? root.edge : "transparent"
             clip: true
 
-            Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on height { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on radius { NumberAnimation { duration: 240 } }
+            // Opening overshoots a touch; closing settles without dipping below the dot.
+            SpringTo { target: mediaIsland; prop: "width"; to: mediaIsland.wTo; dampingRatio: root.mediaOpen ? root.springDamping : 1 }
+            SpringTo { target: mediaIsland; prop: "height"; to: mediaIsland.hTo; dampingRatio: root.mediaOpen ? root.springDamping : 1 }
+            SpringTo { target: mediaIsland; prop: "rCap"; to: root.mediaOpen ? 28 : 40; dampingRatio: 1 }
             Behavior on color { ColorAnimation { duration: 220 } }
 
             Specular { visible: root.mediaOpen }
@@ -1388,7 +1479,10 @@ PanelWindow {
             // DOT — the artwork is the island, ringed by how far through the track it is.
             Item {
                 anchors.fill: parent
-                visible: !root.mediaOpen && !root.mediaNotify
+                property bool shown: !root.mediaOpen && !root.mediaNotify
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 ProgressRing {
                     anchors.fill: parent
                     visible: root.trackProgress > 0
@@ -1402,7 +1496,10 @@ PanelWindow {
             // MEDIA notify (black pill). Ranks below the OSD and a notification.
             RowLayout {
                 anchors { fill: parent; leftMargin: 14; rightMargin: 16 }
-                visible: root.mediaNotify && !root.mediaOpen
+                property bool shown: root.mediaNotify && !root.mediaOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 spacing: 12
                 Art { width: 50; height: 50; radius: 12 }
                 ColumnLayout {
@@ -1418,7 +1515,10 @@ PanelWindow {
             ColumnLayout {
                 id: mediaCol
                 anchors { top: parent.top; left: parent.left; right: parent.right; margins: 14 }
-                visible: root.mediaOpen
+                property bool shown: root.mediaOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 spacing: 10
 
                 RowLayout {
@@ -1496,27 +1596,31 @@ PanelWindow {
             id: centreIsland
             GlassRim { r: centreIsland.radius; opacity: root.voiceShown ? 1 : root.glow; caustic: !root.voiceShown }
 
-            width: root.centreOpen ? 344
+            property real wTo: root.centreOpen ? 344
                  : root.voiceShown ? 230
                  : root.osd !== "" ? 330
                  : root.notif !== null ? 460
                  : root.pillWidth
 
-            height: root.centreOpen ? centreCol.implicitHeight + 28
+            property real hTo: root.centreOpen ? centreCol.implicitHeight + 28
                   : root.voiceShown ? 78
                   : root.osd !== "" ? 58
                   : root.notif !== null ? 76
                   : 40
 
-            radius: root.centreOpen ? 28 : height / 2
+            // Corners: 28 open, a full capsule closed. The cap springs; the
+            // capsule half follows the height as it springs.
+            property real rCap: 40
+            radius: Math.min(height / 2, rCap)
             color: root.centreOpen ? root.glass : root.pill
             border.width: 1
             border.color: root.centreOpen ? root.edge : "transparent"
             clip: true
 
-            Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on height { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on radius { NumberAnimation { duration: 240 } }
+            // Opening overshoots a touch; closing settles without dipping below the dot.
+            SpringTo { target: centreIsland; prop: "width"; to: centreIsland.wTo; dampingRatio: root.centreOpen ? root.springDamping : 1 }
+            SpringTo { target: centreIsland; prop: "height"; to: centreIsland.hTo; dampingRatio: root.centreOpen ? root.springDamping : 1 }
+            SpringTo { target: centreIsland; prop: "rCap"; to: root.centreOpen ? 28 : 40; dampingRatio: 1 }
             Behavior on color { ColorAnimation { duration: 220 } }
 
             Specular { visible: root.centreOpen }
@@ -1526,7 +1630,10 @@ PanelWindow {
             // the one element at true centre never drifts as the sides change.
             Item {
                 anchors.fill: parent
-                visible: !root.centreBusy
+                property bool shown: !root.centreBusy
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
 
                 Row {
                     id: wsRow
@@ -1595,7 +1702,10 @@ PanelWindow {
             Item {
                 id: voiceView
                 anchors.fill: parent
-                visible: root.voiceShown
+                property bool shown: root.voiceShown
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 readonly property bool busy: root.voice === "transcribing"
 
                 Row {
@@ -1681,7 +1791,10 @@ PanelWindow {
             // OSD capsule (volume / brightness / keyboard)
             RowLayout {
                 anchors { fill: parent; leftMargin: 16; rightMargin: 18 }
-                visible: root.osd !== "" && !root.voiceShown
+                property bool shown: root.osd !== "" && !root.voiceShown
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 spacing: 12
                 Capsule {
                     icon: root.osd === "brightness" ? root.ic.sun : root.osd === "kbd" ? root.ic.keyboard : (root.sink && root.sink.audio && root.sink.audio.muted ? root.ic.volOff : root.ic.volHigh)
@@ -1706,7 +1819,10 @@ PanelWindow {
             RowLayout {
                 id: notifRow
                 anchors { fill: parent; leftMargin: 14; rightMargin: 16 }
-                visible: root.notif !== null && root.osd === "" && !root.centreOpen && !root.voiceShown
+                property bool shown: root.notif !== null && root.osd === "" && !root.centreOpen && !root.voiceShown
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 spacing: 12
 
                 NotifIcon { }
@@ -1763,7 +1879,16 @@ PanelWindow {
             ColumnLayout {
                 id: centreCol
                 anchors { top: parent.top; left: parent.left; right: parent.right; margins: 14 }
-                visible: root.centreOpen
+                property bool shown: root.centreOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                property real pageAlpha: 1
+                opacity: fade * pageAlpha; visible: fade > 0; enabled: shown
+                transform: Translate { id: centreSlide }
+                // Reopened before the fade-out finished: catch up to the live page.
+                onShownChanged: if (shown && root.centrePageShown !== root.centrePage) centrePageSwap.restart()
+                // Closed mid-page: switch back to the first page once out of sight.
+                onFadeChanged: if (fade === 0 && root.centrePageShown !== root.centrePage) { root.centrePageShown = root.centrePage; pageAlpha = 1; centreSlide.x = 0 }
                 spacing: 10
 
                 RowLayout {
@@ -1830,7 +1955,7 @@ PanelWindow {
                 // ---- WORLD CLOCK ----
                 RowLayout {
                     Layout.fillWidth: true
-                    visible: root.centrePage === "calendar"
+                    visible: root.centrePageShown === "calendar"
                     spacing: 10
                     Repeater {
                         model: root.worldClocks
@@ -1876,7 +2001,7 @@ PanelWindow {
 
                 Module {
                     Layout.fillWidth: true
-                    visible: root.centrePage === "calendar"
+                    visible: root.centrePageShown === "calendar"
                     implicitHeight: cal.implicitHeight + 24
                     hoverable: false
                     Calendar { id: cal; anchors { fill: parent; margins: 12 }
@@ -1890,14 +2015,14 @@ PanelWindow {
                 // after this machine's.
                 Module {
                     Layout.fillWidth: true
-                    visible: root.centrePage === "weather" && root.wx.hours.length > 0
+                    visible: root.centrePageShown === "weather" && root.wx.hours.length > 0
                     implicitHeight: 86
                     hoverable: false
                     RowLayout {
                         anchors { fill: parent; margins: 10 }
                         spacing: 0
                         Repeater {
-                            model: root.centrePage === "weather" ? root.wx.hours : []
+                            model: root.centrePageShown === "weather" ? root.wx.hours : []
                             ColumnLayout {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1929,15 +2054,15 @@ PanelWindow {
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    visible: root.centrePage === "weather"
+                    visible: root.centrePageShown === "weather"
                     spacing: 10
                     SquareTile { icon: root.ic.thermo; label: root.wx.feels + "\u00b0"; sub: "Feels like"; implicitHeight: 70 }
                     SquareTile { icon: root.ic.humidity; label: root.wx.humidity + "%"; sub: "Humidity"; implicitHeight: 70 }
                     SquareTile { icon: root.ic.wind; label: root.wx.wind + " km/h"; sub: "Wind"; implicitHeight: 70 }
                 }
-                Section { visible: root.centrePage === "weather"; text: "PLACES" }
+                Section { visible: root.centrePageShown === "weather"; text: "PLACES" }
                 Repeater {
-                    model: root.centrePage === "weather" ? root.weatherPlaces : []
+                    model: root.centrePageShown === "weather" ? root.weatherPlaces : []
                     Row_ {
                         required property var modelData
                         required property int index
@@ -1950,7 +2075,7 @@ PanelWindow {
                     }
                 }
                 Row_ {
-                    visible: root.centrePage === "weather" && root.weatherPlaces.length < 2
+                    visible: root.centrePageShown === "weather" && root.weatherPlaces.length < 2
                     hoverable: false
                     icon: root.ic.chevD
                     label: "Add places"
@@ -1959,20 +2084,20 @@ PanelWindow {
 
                 // ---- NOTIFICATIONS (the centre panel's other page) ----
                 Row_ {
-                    visible: root.centrePage === "notifications"
+                    visible: root.centrePageShown === "notifications"
                     icon: root.dnd ? root.ic.bellOff : root.ic.bell
                     label: "Do Not Disturb"; on: root.dnd; showCheck: true
                     sub: root.dnd ? "Silenced — urgent still gets through" : "Notifications show on the island"
                     onClicked: root.dnd = !root.dnd
                 }
-                Section { visible: root.centrePage === "notifications" && root.notifLog.length > 0; text: "RECENT" }
+                Section { visible: root.centrePageShown === "notifications" && root.notifLog.length > 0; text: "RECENT" }
                 Row_ {
-                    visible: root.centrePage === "notifications" && root.notifLog.length === 0
+                    visible: root.centrePageShown === "notifications" && root.notifLog.length === 0
                     hoverable: false
                     icon: root.ic.bell; label: "Nothing yet"; sub: "The last 10 land here"
                 }
                 Repeater {
-                    model: root.centrePage === "notifications" ? root.notifLog : []
+                    model: root.centrePageShown === "notifications" ? root.notifLog : []
                     Row_ {
                         required property var modelData
                         icon: modelData.glyph !== "" ? modelData.glyph : root.ic.bell
@@ -1984,7 +2109,7 @@ PanelWindow {
                     }
                 }
                 Row_ {
-                    visible: root.centrePage === "notifications" && root.notifLog.length > 0
+                    visible: root.centrePageShown === "notifications" && root.notifLog.length > 0
                     icon: root.ic.check; label: "Clear history"; trailing: "Clear"; action: true
                     onClicked: root.notifLog = []
                 }
@@ -2033,17 +2158,21 @@ PanelWindow {
             id: hwIsland
             GlassRim { r: hwIsland.radius; opacity: root.glow }
 
-            width: root.hwOpen ? 360 : 40
-            height: root.hwOpen ? hwCol.implicitHeight + 28 : 40
-            radius: root.hwOpen ? 28 : height / 2
+            property real wTo: root.hwOpen ? 360 : 40
+            property real hTo: root.hwOpen ? hwCol.implicitHeight + 28 : 40
+            // Corners: 28 open, a full capsule closed. The cap springs; the
+            // capsule half follows the height as it springs.
+            property real rCap: 40
+            radius: Math.min(height / 2, rCap)
             color: root.hwOpen ? root.glass : root.pill
             border.width: 1
             border.color: root.hwOpen ? root.edge : "transparent"
             clip: true
 
-            Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on height { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-            Behavior on radius { NumberAnimation { duration: 240 } }
+            // Opening overshoots a touch; closing settles without dipping below the dot.
+            SpringTo { target: hwIsland; prop: "width"; to: hwIsland.wTo; dampingRatio: root.hwOpen ? root.springDamping : 1 }
+            SpringTo { target: hwIsland; prop: "height"; to: hwIsland.hTo; dampingRatio: root.hwOpen ? root.springDamping : 1 }
+            SpringTo { target: hwIsland; prop: "rCap"; to: root.hwOpen ? 28 : 40; dampingRatio: 1 }
             Behavior on color { ColorAnimation { duration: 220 } }
 
             Specular { visible: root.hwOpen }
@@ -2052,7 +2181,10 @@ PanelWindow {
             // both facts, and the colour is the only thing that ever shouts.
             Item {
                 anchors.fill: parent
-                visible: !root.hwOpen
+                property bool shown: !root.hwOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
                 ProgressRing {
                     anchors.fill: parent
                     value: root.battery ? root.battery.percentage : 0
@@ -2074,13 +2206,22 @@ PanelWindow {
             ColumnLayout {
                 id: hwCol
                 anchors { top: parent.top; left: parent.left; right: parent.right; margins: 14 }
-                visible: root.hwOpen
+                property bool shown: root.hwOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                property real pageAlpha: 1
+                opacity: fade * pageAlpha; visible: fade > 0; enabled: shown
+                transform: Translate { id: hwSlide }
+                // Reopened before the fade-out finished: catch up to the live page.
+                onShownChanged: if (shown && root.pageShown !== root.page) pageSwap.restart()
+                // Closed mid-page: switch back to the first page once out of sight.
+                onFadeChanged: if (fade === 0 && root.pageShown !== root.page) { root.pageShown = root.page; pageAlpha = 1; hwSlide.x = 0 }
                 spacing: 10
 
             // Power actions: four taps at the top, no page to walk into.
             RowLayout {
                 Layout.fillWidth: true
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 spacing: 8
                 Repeater {
                     model: [
@@ -2101,7 +2242,7 @@ PanelWindow {
             }
 
             Row_ {
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 chevron: true
                 icon: root.battery && root.battery.state === UPowerDeviceState.Charging ? root.ic.batteryChg : root.ic.battery
                 on: root.battery !== null && root.battery.state === UPowerDeviceState.Charging
@@ -2117,7 +2258,7 @@ PanelWindow {
             }
 
             Row_ {
-                visible: root.page === "" && root.podsOn
+                visible: root.pageShown === "" && root.podsOn
                 chevron: true
                 icon: root.ic.headphones
                 label: root.pods.device_name || "AirPods"
@@ -2127,7 +2268,7 @@ PanelWindow {
 
             RowLayout {
                 Layout.fillWidth: true
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 spacing: 10
 
                 Module {
@@ -2205,14 +2346,14 @@ PanelWindow {
             }
 
             SliderTile {
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 label: "Display"; icon: root.ic.sun
                 value: root.brightness / 100
                 trailing: root.brightness + "%"
                 onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-c", "backlight", "set", root.brightness + "%"]) }
             }
             SliderTile {
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 label: "Sound"
                 icon: root.sink && root.sink.audio && root.sink.audio.muted ? root.ic.volOff : root.ic.volHigh
                 muted: root.sink && root.sink.audio && root.sink.audio.muted
@@ -2221,21 +2362,21 @@ PanelWindow {
                 onMoved: function(v) { if (root.sink) root.sink.audio.volume = v }
             }
             SliderTile {
-                visible: root.page === ""
+                visible: root.pageShown === ""
                 label: "Keyboard Brightness"; icon: root.ic.keyboard
                 value: root.kbd / Math.max(root.kbdMax, 1)
                 onMoved: function(v) { root.kbd = Math.round(v * root.kbdMax); root.run(["brightnessctl", "-q", "-d", "asus::kbd_backlight", "set", String(root.kbd)]) }
             }
 
-            PageHeader { visible: root.page === "wifi"; title: "Wi‑Fi" }
+            PageHeader { visible: root.pageShown === "wifi"; title: "Wi‑Fi" }
             Row_ {
-                visible: root.page === "wifi"
+                visible: root.pageShown === "wifi"
                 icon: root.wifiOn ? root.ic.wifi : root.ic.wifiOff; label: "Wi‑Fi"; on: root.wifiOn; trailing: root.wifiOn ? "On" : "Off"
                 onClicked: { root.run(["nmcli", "radio", "wifi", root.wifiOn ? "off" : "on"]); root.wifiOn = !root.wifiOn; wifiProbe.running = true }
             }
-            Section { visible: root.page === "wifi" && root.networks.some(function(n) { return n.inUse }); text: "CONNECTED" }
+            Section { visible: root.pageShown === "wifi" && root.networks.some(function(n) { return n.inUse }); text: "CONNECTED" }
             Repeater {
-                model: root.page === "wifi" ? root.networks.filter(function(n) { return n.inUse }) : []
+                model: root.pageShown === "wifi" ? root.networks.filter(function(n) { return n.inUse }) : []
                 Row_ {
                     required property var modelData
                     icon: modelData.secure ? root.ic.lock : root.ic.wifi
@@ -2248,9 +2389,9 @@ PanelWindow {
                     onClicked: root.disconnectWifi()
                 }
             }
-            Section { visible: root.page === "wifi" && root.networks.some(function(n) { return !n.inUse }); text: "OTHER NETWORKS" }
+            Section { visible: root.pageShown === "wifi" && root.networks.some(function(n) { return !n.inUse }); text: "OTHER NETWORKS" }
             Repeater {
-                model: root.page === "wifi" ? root.networks.filter(function(n) { return !n.inUse }) : []
+                model: root.pageShown === "wifi" ? root.networks.filter(function(n) { return !n.inUse }) : []
                 Row_ {
                     required property var modelData
                     icon: modelData.secure ? root.ic.lock : root.ic.wifi
@@ -2260,7 +2401,7 @@ PanelWindow {
                 }
             }
             Rectangle {
-                visible: root.page === "wifi" && root.askPassFor !== ""
+                visible: root.pageShown === "wifi" && root.askPassFor !== ""
                 Layout.fillWidth: true; implicitHeight: 40; radius: 14; color: root.tile
                 border.color: root.accent; border.width: 1
                 TextInput {
@@ -2276,17 +2417,17 @@ PanelWindow {
             }
 
             // ---- BLUETOOTH ----
-            PageHeader { visible: root.page === "bluetooth"; title: "Bluetooth" }
+            PageHeader { visible: root.pageShown === "bluetooth"; title: "Bluetooth" }
             Row_ {
-                visible: root.page === "bluetooth"
+                visible: root.pageShown === "bluetooth"
                 icon: root.bt && root.bt.enabled ? root.ic.bt : root.ic.btOff; label: "Bluetooth"; on: root.bt ? root.bt.enabled : false
                 sub: root.bt && root.bt.discovering ? "Scanning…" : ""
                 trailing: root.bt && root.bt.enabled ? "On" : "Off"
                 onClicked: if (root.bt) root.bt.enabled = !root.bt.enabled
             }
-            Section { visible: root.page === "bluetooth"; text: "DEVICES" }
+            Section { visible: root.pageShown === "bluetooth"; text: "DEVICES" }
             Repeater {
-                model: root.page === "bluetooth" && root.bt ? root.bt.devices.values.filter(function(d) {
+                model: root.pageShown === "bluetooth" && root.bt ? root.bt.devices.values.filter(function(d) {
                     return d.name !== "" && !/^([0-9A-F]{2}-){5}[0-9A-F]{2}$/i.test(d.name) && (d.paired || d.connected || root.bt.discovering)
                 }).sort(function(x, y) { return (y.connected - x.connected) || (y.paired - x.paired) }).slice(0, 8) : []
                 Row_ {
@@ -2302,10 +2443,10 @@ PanelWindow {
             }
 
             // ---- AUDIO ----
-            PageHeader { visible: root.page === "audio"; title: "Sound" }
-            Section { visible: root.page === "audio"; text: "OUTPUT" }
+            PageHeader { visible: root.pageShown === "audio"; title: "Sound" }
+            Section { visible: root.pageShown === "audio"; text: "OUTPUT" }
             Repeater {
-                model: root.page === "audio" ? Pipewire.nodes.values.filter(function(n) { return n.isSink && !n.isStream && n.audio }) : []
+                model: root.pageShown === "audio" ? Pipewire.nodes.values.filter(function(n) { return n.isSink && !n.isStream && n.audio }) : []
                 Row_ {
                     required property var modelData
                     icon: root.ic.headphones
@@ -2315,9 +2456,9 @@ PanelWindow {
                     onClicked: Pipewire.preferredDefaultAudioSink = modelData
                 }
             }
-            Section { visible: root.page === "audio"; text: "INPUT" }
+            Section { visible: root.pageShown === "audio"; text: "INPUT" }
             Repeater {
-                model: root.page === "audio" ? Pipewire.nodes.values.filter(function(n) { return !n.isSink && !n.isStream && n.audio }) : []
+                model: root.pageShown === "audio" ? Pipewire.nodes.values.filter(function(n) { return !n.isSink && !n.isStream && n.audio }) : []
                 Row_ {
                     required property var modelData
                     icon: root.ic.mic
@@ -2329,18 +2470,18 @@ PanelWindow {
             }
 
             // ---- POWER ----
-            PageHeader { visible: root.page === "power"; title: "Battery" }
+            PageHeader { visible: root.pageShown === "power"; title: "Battery" }
             Row_ {
-                visible: root.page === "power"
+                visible: root.pageShown === "power"
                 hoverable: false
                 icon: root.battery && root.battery.state === UPowerDeviceState.Charging ? root.ic.batteryChg : root.ic.battery
                 on: root.battery && root.battery.state === UPowerDeviceState.Charging
                 label: root.battery ? Math.round(root.battery.percentage * 100) + "%" : ""
                 sub: root.battery && root.battery.state === UPowerDeviceState.Charging ? "Charging" : (root.chargeLimit > 0 ? "Charge limit " + root.chargeLimit + "%" : "On power")
             }
-            Section { visible: root.page === "power" && (root.peripherals.length > 0 || root.podsOn); text: "DEVICES" }
+            Section { visible: root.pageShown === "power" && (root.peripherals.length > 0 || root.podsOn); text: "DEVICES" }
             Row_ {
-                visible: root.page === "power" && root.podsOn
+                visible: root.pageShown === "power" && root.podsOn
                 chevron: true
                 icon: root.ic.headphones
                 label: root.pods.device_name || "AirPods"
@@ -2348,7 +2489,7 @@ PanelWindow {
                 onClicked: root.go("airpods")
             }
             Repeater {
-                model: root.page === "power" ? root.peripherals : []
+                model: root.pageShown === "power" ? root.peripherals : []
                 Row_ {
                     required property var modelData
                     hoverable: false
@@ -2362,13 +2503,13 @@ PanelWindow {
             }
 
             // ---- AIRPODS ----
-            PageHeader { visible: root.page === "airpods"; title: root.pods.model_name || "AirPods" }
+            PageHeader { visible: root.pageShown === "airpods"; title: root.pods.model_name || "AirPods" }
             RowLayout {
-                visible: root.page === "airpods"
+                visible: root.pageShown === "airpods"
                 Layout.fillWidth: true
                 spacing: 10
                 Repeater {
-                    model: root.page === "airpods" ? [["Left", root.pods.left], ["Right", root.pods.right], ["Case", root.pods["case"]]] : []
+                    model: root.pageShown === "airpods" ? [["Left", root.pods.left], ["Right", root.pods.right], ["Case", root.pods["case"]]] : []
                     SquareTile {
                         required property var modelData
                         readonly property var p: modelData[1]
@@ -2381,15 +2522,15 @@ PanelWindow {
                     }
                 }
             }
-            Section { visible: root.page === "airpods" && root.podModes.length > 0; text: "LISTENING MODE" }
+            Section { visible: root.pageShown === "airpods" && root.podModes.length > 0; text: "LISTENING MODE" }
             Chips {
-                visible: root.page === "airpods" && root.podModes.length > 0
+                visible: root.pageShown === "airpods" && root.podModes.length > 0
                 model: root.podModes
                 current: String(root.pods.noise_mode)
                 onPicked: function(v) { root.podsCtl(["noise:off", "noise:anc", "noise:transparency", "noise:adaptive"][Number(v)]) }
             }
             SliderTile {
-                visible: root.page === "airpods" && root.pods.noise_mode === 3
+                visible: root.pageShown === "airpods" && root.pods.noise_mode === 3
                 label: "Adaptive level"; icon: root.ic.headphones
                 value: (root.pods.adaptive_noise_level || 0) / 100
                 trailing: (root.pods.adaptive_noise_level || 0) + "%"
@@ -2398,7 +2539,7 @@ PanelWindow {
             Row_ {
                 // airpods-spatial.service (~/.config/systemd/user) runs the HRTF filter as its own sink.
                 readonly property bool spatial: root.sink !== null && root.sink.name === "effect_input.airpods_spatial"
-                visible: root.page === "airpods"
+                visible: root.pageShown === "airpods"
                 icon: root.ic.headphones
                 on: spatial
                 label: "Spatial Audio"
@@ -2408,7 +2549,7 @@ PanelWindow {
                     : "systemctl --user enable --now airpods-spatial.service && for i in $(seq 25); do pactl set-default-sink effect_input.airpods_spatial 2>/dev/null && exit 0; sleep 0.2; done; exit 1"])
             }
             Row_ {
-                visible: root.page === "airpods" && root.pods.supports_conversational_awareness === true
+                visible: root.pageShown === "airpods" && root.pods.supports_conversational_awareness === true
                 icon: root.ic.headphones
                 on: root.pods.conversational_awareness === true
                 label: "Conversation Awareness"
@@ -2416,33 +2557,33 @@ PanelWindow {
                 onClicked: root.podsCtl(root.pods.conversational_awareness ? "ca:off" : "ca:on")
             }
             Row_ {
-                visible: root.page === "airpods" && root.pods.supports_one_bud_anc === true
+                visible: root.pageShown === "airpods" && root.pods.supports_one_bud_anc === true
                 icon: root.ic.headphones
                 on: root.pods.one_bud_anc_mode === true
                 label: "Noise Control with One AirPod"
                 sub: "Keep the listening mode with one in"
                 onClicked: root.podsCtl(root.pods.one_bud_anc_mode ? "onebud:off" : "onebud:on")
             }
-            Section { visible: root.page === "airpods"; text: "PAUSE MEDIA WHEN" }
+            Section { visible: root.pageShown === "airpods"; text: "PAUSE MEDIA WHEN" }
             Chips {
-                visible: root.page === "airpods"
+                visible: root.pageShown === "airpods"
                 model: [{ value: "0", label: "One is out" }, { value: "1", label: "Both are out" }, { value: "2", label: "Never" }]
                 current: String(root.pods.ear_detection_behavior)
                 onPicked: function(v) { root.podsCtl(["ear:one", "ear:both", "ear:off"][Number(v)]) }
             }
 
             // ---- FANS ----
-            PageHeader { visible: root.page === "fans"; title: "Fans" }
-            Section { visible: root.page === "fans"; text: "PROFILE" }
+            PageHeader { visible: root.pageShown === "fans"; title: "Fans" }
+            Section { visible: root.pageShown === "fans"; text: "PROFILE" }
             Chips {
-                visible: root.page === "fans"
+                visible: root.pageShown === "fans"
                 model: root.profiles
                 current: root.fanStat.profile || ""
                 onPicked: function(v) { root.setProfile(v) }
             }
-            Section { visible: root.page === "fans"; text: "SPEEDS" }
+            Section { visible: root.pageShown === "fans"; text: "SPEEDS" }
             Repeater {
-                model: root.page === "fans" ? root.fanStat.fans : []
+                model: root.pageShown === "fans" ? root.fanStat.fans : []
                 Row_ {
                     required property var modelData
                     hoverable: false
@@ -2451,40 +2592,40 @@ PanelWindow {
                     trailing: modelData.rpm + " rpm"
                 }
             }
-            Section { visible: root.page === "fans"; text: "THERMALS" }
-            Row_ { visible: root.page === "fans"; hoverable: false; icon: root.ic.thermo; label: "CPU"; trailing: root.fanStat.cpu !== null && root.fanStat.cpu !== undefined ? root.fanStat.cpu + " °C" : "—" }
-            Row_ { visible: root.page === "fans"; hoverable: false; icon: root.ic.gpu; label: "dGPU"; trailing: root.fanStat.dgpu || "—"; sub: root.fanStat.gpu !== null && root.fanStat.gpu !== undefined ? root.fanStat.gpu + " °C" : "" }
+            Section { visible: root.pageShown === "fans"; text: "THERMALS" }
+            Row_ { visible: root.pageShown === "fans"; hoverable: false; icon: root.ic.thermo; label: "CPU"; trailing: root.fanStat.cpu !== null && root.fanStat.cpu !== undefined ? root.fanStat.cpu + " °C" : "—" }
+            Row_ { visible: root.pageShown === "fans"; hoverable: false; icon: root.ic.gpu; label: "dGPU"; trailing: root.fanStat.dgpu || "—"; sub: root.fanStat.gpu !== null && root.fanStat.gpu !== undefined ? root.fanStat.gpu + " °C" : "" }
 
             // ---- SLASH LEDS ----
-            PageHeader { visible: root.page === "slash"; title: "Lid LEDs" }
+            PageHeader { visible: root.pageShown === "slash"; title: "Lid LEDs" }
             Row_ {
-                visible: root.page === "slash"
+                visible: root.pageShown === "slash"
                 icon: root.ic.led; label: "Slash"; on: root.slash.enabled === true; trailing: root.slash.enabled === true ? "On" : "Off"
                 onClicked: root.slashctl([root.slash.enabled === true ? "--disable" : "--enable"])
             }
             SliderTile {
-                visible: root.page === "slash"
+                visible: root.pageShown === "slash"
                 label: "Brightness"; icon: root.ic.sun
                 value: (Number(root.slash.brightness) || 0) / 255
                 onMoved: function(v) { var s = root.slash; s.brightness = Math.round(v * 255); root.slash = s; slashSettle.restart() }
             }
-            Section { visible: root.page === "slash"; text: "ANIMATION" }
+            Section { visible: root.pageShown === "slash"; text: "ANIMATION" }
             Chips {
-                visible: root.page === "slash"
+                visible: root.pageShown === "slash"
                 model: root.slashModes
                 current: String(root.slash.display_mode || "")
                 onPicked: function(v) { root.slashctl(["--mode", v]) }
             }
-            Section { visible: root.page === "slash"; text: "INTERVAL" }
+            Section { visible: root.pageShown === "slash"; text: "INTERVAL" }
             Chips {
-                visible: root.page === "slash"
+                visible: root.pageShown === "slash"
                 model: ["0", "1", "2", "3", "4", "5"]
                 current: String(root.slash.display_interval !== undefined ? root.slash.display_interval : "")
                 onPicked: function(v) { root.slashctl(["--interval", v]) }
             }
-            Section { visible: root.page === "slash"; text: "SHOW" }
+            Section { visible: root.pageShown === "slash"; text: "SHOW" }
             Repeater {
-                model: root.page === "slash" ? [
+                model: root.pageShown === "slash" ? [
                     { key: "show_on_battery", flag: "-b", label: "On battery" },
                     { key: "show_on_boot", flag: "-B", label: "On boot" },
                     { key: "show_on_shutdown", flag: "-S", label: "On shutdown" },
@@ -2500,24 +2641,24 @@ PanelWindow {
             }
 
             // ---- DISPLAY ----
-            PageHeader { visible: root.page === "display"; title: "Display" }
+            PageHeader { visible: root.pageShown === "display"; title: "Display" }
             SliderTile {
-                visible: root.page === "display"
+                visible: root.pageShown === "display"
                 label: "Brightness"; icon: root.ic.sun
                 value: root.brightness / 100
                 trailing: root.brightness + "%"
                 onMoved: function(v) { root.brightness = Math.round(v * 100); root.run(["brightnessctl", "-q", "-c", "backlight", "set", root.brightness + "%"]) }
             }
-            Section { visible: root.page === "display"; text: "REFRESH RATE · " + root.monitorName }
+            Section { visible: root.pageShown === "display"; text: "REFRESH RATE · " + root.monitorName }
             Chips {
-                visible: root.page === "display"
+                visible: root.pageShown === "display"
                 model: root.refreshRates.map(function(r) { return { value: String(r), label: r + " Hz" } })
                 current: String(root.refreshRate)
                 onPicked: function(v) { root.refreshRate = Number(v); displayAction.command = [Quickshell.env("HOME") + "/.config/omarchy/plugins/acs.monitor/refresh-rate", root.monitorName, v]; displayAction.running = true }
             }
-            Section { visible: root.page === "display"; text: "NVIDIA dGPU" }
+            Section { visible: root.pageShown === "display"; text: "NVIDIA dGPU" }
             Row_ {
-                visible: root.page === "display"
+                visible: root.pageShown === "display"
                 icon: root.ic.gpu
                 label: root.dgpuControl === "on" ? "Always on" : "Automatic"
                 sub: root.dgpuControl === "on" ? "Stays powered" : "Sleeps in D3cold when idle · now " + (root.dgpuStatus || "unknown")
