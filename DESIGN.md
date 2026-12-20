@@ -306,6 +306,7 @@ One text field (Wi‑Fi password): 40px, `radius: 14`, `tile` fill, 12px text in
 - **Do** keep new island states inside that island's `wTo` / `hTo` ternaries so the size springs cover them, and switch content with the `shown` / `fade` / `FadeBehavior` pattern, never a bare `visible:`.
 - **Do** gate anything drawn on a page with `pageShown` / `centrePageShown`, not `page` / `centrePage`, so the old page survives its fade-out; timers, probes and buttons stay on the live page.
 - **Do** put state on a dot in its ring, never as a second mark beside the core.
+- **Do** show an action that takes time on its own row the moment it is clicked: the verb as the sub line ("Connecting…"), the accent ring running round the row's icon (`Row_ { busy: true }`), and no trailing verb until it settles. Report a failure in the sub line in `danger` for four seconds (`Row_ { alert: true }`), with the verb back so it can be retried.
 - **Do** mask each island into the window `mask` region separately; the Row's own bounding box would swallow clicks in the empty space beside an open panel.
 - **Do** route anything that must re-theme through `applyTheme()`; the `island theme` IPC and the open-control reload already call it.
 

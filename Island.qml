@@ -235,6 +235,71 @@ PanelWindow {
         if (root.bt) root.bt.discovering = name === "bluetooth"
     }
 
+    // ---- Bluetooth actions in flight ----
+    // BlueZ takes seconds to connect or pair and reports a failure only to the
+    // log. So a click shows its verb at once, the row follows the device's own
+    // state from there, and an action that falls back or runs out of time says
+    // so for a few seconds. Keyed by device address.
+    property var btPending: ({})          // address -> { verb, at, busySeen, failed }
+    function btSet(addr, v) { var p = Object.assign({}, root.btPending); if (v) p[addr] = v; else delete p[addr]; root.btPending = p }
+    function btMark(addr) { var p = root.btPending[addr]; if (p && !p.busySeen) root.btSet(addr, Object.assign({}, p, { busySeen: true })) }
+    function btFail(addr) { var p = root.btPending[addr]; if (p) root.btSet(addr, Object.assign({}, p, { failed: true, at: Date.now() })) }
+    function btBegin(d, verb) { root.btSet(d.address, { verb: verb, at: Date.now(), busySeen: false, failed: false }) }
+    function btAct(d) {
+        var p = root.btPending[d.address]
+        if (d.pairing || (p && !p.failed && p.verb === "pair")) { d.cancelPair(); root.btSet(d.address, null); return }
+        if (p && !p.failed) return          // connecting or disconnecting: let it finish
+        var verb = d.connected ? "disconnect" : d.paired ? "connect" : "pair"
+        root.btBegin(d, verb)
+        if (verb === "disconnect") d.disconnect(); else if (verb === "connect") d.connect(); else d.pair()
+    }
+    // Runs on every change of a device's state, pairing or paired flag, and on the tick below.
+    function btSettle(d) {
+        var p = root.btPending[d.address], S = BluetoothDeviceState
+        if (!p || p.failed) return
+        if (p.verb === "connect") {
+            if (d.state === S.Connected) root.btSet(d.address, null)
+            else if (d.state === S.Connecting) root.btMark(d.address)
+            else if (p.busySeen && d.state === S.Disconnected) root.btFail(d.address)
+        } else if (p.verb === "disconnect") {
+            if (d.state === S.Disconnected) root.btSet(d.address, null)
+            else if (d.state === S.Disconnecting) root.btMark(d.address)
+            else if (p.busySeen && d.state === S.Connected) root.btFail(d.address)
+        } else if (p.verb === "pair") {
+            // Paired: trust it so it reconnects on its own, then connect, which is what Pair meant.
+            if (d.paired) { d.trusted = true; root.btBegin(d, "connect"); d.connect() }
+            else if (d.pairing) root.btMark(d.address)
+            else if (p.busySeen) root.btFail(d.address)
+        }
+    }
+    function btDevices() { return root.bt ? root.bt.devices.values : [] }
+    Timer {
+        interval: 500; repeat: true
+        running: Object.keys(root.btPending).length > 0
+        onTriggered: {
+            var now = Date.now(), limit = { connect: 20000, disconnect: 10000, pair: 30000 }
+            root.btDevices().forEach(function(d) { if (root.btPending[d.address]) root.btSettle(d) })
+            Object.keys(root.btPending).forEach(function(a) {
+                var p = root.btPending[a]
+                if (p.failed && now - p.at > 4000) root.btSet(a, null)
+                else if (!p.failed && now - p.at > limit[p.verb]) root.btFail(a)
+            })
+        }
+    }
+    // What a device row says: the action in flight first, then the device's state.
+    function btView(d) {
+        var p = root.btPending[d.address], S = BluetoothDeviceState
+        var live = p && !p.failed
+        if (d.pairing || (live && p.verb === "pair")) return { sub: "Pairing…", trailing: "Cancel", busy: true, failed: false }
+        if (d.state === S.Connecting || (live && p.verb === "connect")) return { sub: "Connecting…", trailing: "", busy: true, failed: false }
+        if (d.state === S.Disconnecting || (live && p.verb === "disconnect")) return { sub: "Disconnecting…", trailing: "", busy: true, failed: false }
+        var v = d.connected ? { sub: "Connected" + (d.batteryAvailable ? " · " + Math.round(d.battery * 100) + "%" : ""), trailing: "Disconnect" }
+              : d.paired ? { sub: "Paired", trailing: "Connect" } : { sub: "Available", trailing: "Pair" }
+        v.busy = false; v.failed = !!(p && p.failed)
+        if (v.failed) v.sub = p.verb === "pair" ? "Couldn't pair" : p.verb === "connect" ? "Couldn't connect" : "Couldn't disconnect"
+        return v
+    }
+
     Connections {
         target: root.player
         function onTrackChanged() { root.notifyMedia() }
@@ -1107,7 +1172,9 @@ PanelWindow {
         color: hover && hoverable ? root.tileHover : root.tile
         border.width: 1
         border.color: Qt.rgba(root.edge.r, root.edge.g, root.edge.b, root.edge.a * 0.7)
+        scale: area.pressed && hoverable ? 0.98 : 1
         Behavior on color { ColorAnimation { duration: 160 } }
+        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
         Rectangle {
             anchors { top: parent.top; left: parent.left; right: parent.right; margins: 1; leftMargin: mod.radius; rightMargin: mod.radius }
             height: 1
@@ -1281,18 +1348,33 @@ PanelWindow {
         property bool showCheck: false
         property bool chevron: false
         property string chevronIcon: root.ic.chevR
+        property bool busy: false       // an action is in flight: a ring runs round the icon
+        property bool alert: false      // the sub line reports a failure
         Layout.fillWidth: true
         implicitHeight: sub !== "" ? 46 : 40
         radius: 14
         RowLayout {
             anchors { fill: parent; leftMargin: 10; rightMargin: 12 }
             spacing: 10
-            Circle { visible: row.icon !== ""; icon: row.icon; on: row.on; toggles: false; width: 26; height: 26; radius: 13 }
+            Circle {
+                visible: row.icon !== ""; icon: row.icon; on: row.on; toggles: false; width: 26; height: 26; radius: 13
+                Shape {
+                    anchors.centerIn: parent; width: 32; height: 32
+                    opacity: row.busy ? 1 : 0; visible: opacity > 0
+                    Behavior on opacity { NumberAnimation { duration: 160 } }
+                    preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        strokeColor: root.accent; strokeWidth: 2; fillColor: "transparent"; capStyle: ShapePath.RoundCap
+                        PathAngleArc { centerX: 16; centerY: 16; radiusX: 15; radiusY: 15; startAngle: -90; sweepAngle: 100 }
+                    }
+                    RotationAnimator on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: row.busy }
+                }
+            }
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 0
                 Text { Layout.fillWidth: true; text: row.label; color: root.text1; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight }
-                Text { Layout.fillWidth: true; visible: row.sub !== ""; text: row.sub; color: root.text2; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideRight }
+                Text { Layout.fillWidth: true; visible: row.sub !== ""; text: row.sub; color: row.alert ? root.danger : root.text2; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideRight }
             }
             Text { visible: row.trailing !== ""; text: row.trailing; color: row.action ? root.accent : root.text2; font.family: root.fam; font.pixelSize: 11; font.weight: row.action ? Font.DemiBold : Font.Normal }
             Glyph { visible: row.showCheck && row.on; text: root.ic.check; color: root.accent; font.pixelSize: 15 }
@@ -2431,14 +2513,24 @@ PanelWindow {
                     return d.name !== "" && !/^([0-9A-F]{2}-){5}[0-9A-F]{2}$/i.test(d.name) && (d.paired || d.connected || root.bt.discovering)
                 }).sort(function(x, y) { return (y.connected - x.connected) || (y.paired - x.paired) }).slice(0, 8) : []
                 Row_ {
+                    id: btRow
                     required property var modelData
+                    readonly property var view: root.btView(modelData)
                     icon: root.ic.bt
                     label: modelData.name
-                    sub: modelData.connected ? "Connected" + (modelData.batteryAvailable ? " · " + Math.round(modelData.battery * 100) + "%" : "") : modelData.paired ? "Paired" : "Available"
+                    sub: view.sub
+                    alert: view.failed
+                    busy: view.busy
                     on: modelData.connected
-                    trailing: modelData.connected ? "Disconnect" : (modelData.paired ? "Connect" : "Pair")
+                    trailing: view.trailing
                     action: true
-                    onClicked: modelData.connected ? modelData.disconnect() : (modelData.paired ? modelData.connect() : modelData.pair())
+                    onClicked: root.btAct(modelData)
+                    Connections {
+                        target: btRow.modelData
+                        function onStateChanged() { root.btSettle(btRow.modelData) }
+                        function onPairingChanged() { root.btSettle(btRow.modelData) }
+                        function onPairedChanged() { root.btSettle(btRow.modelData) }
+                    }
                 }
             }
 
