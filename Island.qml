@@ -46,24 +46,23 @@ PanelWindow {
     property bool dnd: false                  // do not disturb: nothing but Critical reaches the pill
     property var notifLog: []                 // the last 10, newest first, as plain data — see notifRecord
     // Summaries. A body too long for the widest pill is rewritten to fit by a small
-    // local model and swapped in when it comes back: about a third of a second, two
-    // or three if the model had to load first. Until then, and whenever the rewrite
-    // is refused, the pill shows the original cut off. Nothing leaves the machine:
-    // the model runs under the user's ollama.service on 127.0.0.1, and if that is
-    // down the pill simply keeps the original. The sender's own words are always in
-    // the centre panel's list.
+    // local model, and the notification is held back until the rewrite is in: about
+    // a third of a second, two or three if the model had to load first. It then
+    // arrives already whole, with its sound. Held no longer than notifHoldMs: past
+    // that it shows the original cut off and the rewrite fades in if it ever comes,
+    // which is also what a refused rewrite leaves. Nothing leaves the machine: the
+    // model runs under the user's ollama.service on 127.0.0.1, and if that is down
+    // nothing is held at all. The sender's own words are always in the centre
+    // panel's list.
     readonly property bool notifSummaries: true
     readonly property string notifModel: "granite4.1:3b"
     property var notifShort: ({})             // notification id -> { of: the body it rewrote, text: the rewrite, "" if refused }
     readonly property var notifShortFor: notif ? notifShort[notif.id] : undefined
     readonly property bool notifIsShort: !!notifShortFor && notifShortFor.of === notifBody && notifShortFor.text !== ""
     readonly property string notifShown: notifIsShort ? notifShortFor.text : notifBody
-    // What the body may take at the pill's widest: the cap less notifRow's margins
-    // (20), the icon and its gap (38), the title and its gap (8), the rewrite mark
-    // and its gap (20), and the +N badge and its gap (32).
-    readonly property real notifBodyRoom: notifMaxWidth - 86
-        - Math.min(Math.ceil(notifTitleTm.advanceWidth), (notifMaxWidth - 58) * 0.55)
-        - (notifs.length > 1 ? 32 : 0)
+    readonly property int notifHoldMs: 6000
+    property var notifHeld: []                // arrived, too long, waiting for their rewrite; oldest first
+    property var notifHeldAt: ({})            // notification id -> when it arrived, in ms
     onNotifChanged: notifNext.restart()
     onNotifBodyChanged: notifNext.restart()
     property string centrePage: "calendar"    // what the centre panel shows: "calendar" | "notifications" | "weather"
@@ -361,11 +360,40 @@ PanelWindow {
             // Without tracked the object is destroyed the moment this returns.
             n.tracked = true
             n.closed.connect(function() { root.notifClose(n, false) })
-            // Newest first: the island always shows the most recent one, and the
-            // ones behind it wait as the +N counter.
-            root.notifs = [n].concat(root.notifs)
-            root.notifArm()
-            root.notifChime(n)
+            // Too long for the pill: it waits for its rewrite, off screen.
+            if (root.notifSummaries && root.notifFit(n).over) {
+                root.notifHeldAt[n.id] = Date.now()
+                root.notifHeld = root.notifHeld.concat([n])
+                notifNext.restart()
+            } else root.notifShow(n)
+        }
+    }
+
+    // Newest first: the island always shows the most recent one, and the ones
+    // behind it wait as the +N counter.
+    function notifShow(n) {
+        root.notifs = [n].concat(root.notifs)
+        root.notifArm()
+        root.notifChime(n)
+    }
+    // Let a held notification through, with whatever rewrite it has by now.
+    function notifRelease(n) {
+        var out = []
+        for (var i = 0; i < root.notifHeld.length; i++) if (root.notifHeld[i] !== n) out.push(root.notifHeld[i])
+        if (out.length === root.notifHeld.length) return
+        root.notifHeld = out
+        delete root.notifHeldAt[n.id]
+        root.notifShow(n)
+    }
+    Timer {
+        interval: 200; repeat: true; running: root.notifHeld.length > 0
+        onTriggered: {
+            var late = []
+            for (var i = 0; i < root.notifHeld.length; i++) {
+                var n = root.notifHeld[i]
+                if (Date.now() - (root.notifHeldAt[n.id] || 0) >= root.notifHoldMs) late.push(n)
+            }
+            for (var j = 0; j < late.length; j++) root.notifRelease(late[j])
         }
     }
 
@@ -425,6 +453,10 @@ PanelWindow {
             if (x && x !== n) out.push(x)
         }
         root.notifs = out
+        // Closed by its sender while it was still waiting for its rewrite.
+        var held = []
+        for (var k = 0; k < root.notifHeld.length; k++) if (root.notifHeld[k] !== n) held.push(root.notifHeld[k])
+        if (held.length !== root.notifHeld.length) { root.notifHeld = held; delete root.notifHeldAt[n.id] }
         if (root.notifShort[n.id] !== undefined) { var m = Object.assign({}, root.notifShort); delete m[n.id]; root.notifShort = m }
         if (dismiss) n.dismiss()
         if (head === n) root.notifArm()
@@ -454,19 +486,32 @@ PanelWindow {
 
     // Bodies may carry the freedesktop markup subset. The pill is one line of
     // plain text, so drop the tags instead of rendering them.
-    readonly property string notifBody: notif ? String(notif.body || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim() : ""
+    function notifClean(body) { return String(body || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim() }
+    readonly property string notifBody: notif ? notifClean(notif.body) : ""
 
     // ---- notification summaries ----------------------------------------------
-    // One request at a time, to the head of the queue only. The prompt asks for a
-    // number of words, because a model this size cannot count characters; what
-    // comes back is measured, and one that is still too wide gets a single "too
-    // long" follow-up before it is refused.
-    TextMetrics { id: notifBodyTm; font.family: root.fam; font.pixelSize: 12; text: root.notifBody }
+    // One request at a time: the held ones first, oldest first, then the one on
+    // the pill if it got there without a rewrite. The prompt asks for a number of
+    // words, because a model this size cannot count characters; what comes back
+    // is measured, and one that is still too wide gets a single "too long"
+    // follow-up before it is refused.
     TextMetrics { id: notifOutTm; font.family: root.fam; font.pixelSize: 12 }
-    TextMetrics {
-        id: notifTitleTm
-        font.family: root.fam; font.pixelSize: 13; font.weight: Font.DemiBold
-        text: root.notif ? (root.notif.summary || root.notif.appName || "Notification") : ""
+    TextMetrics { id: notifTitleTm; font.family: root.fam; font.pixelSize: 13; font.weight: Font.DemiBold }
+    // Measure one notification against the pill at its widest. The room is the
+    // cap less notifRow's margins (20), the icon and its gap (38), the title and
+    // its gap (8), the rewrite mark and its gap (20), and the +N badge and its gap
+    // (32) when it will have others behind it.
+    function notifFit(n) {
+        var body = root.notifClean(n.body)
+        notifTitleTm.text = String(n.summary || n.appName || "Notification")
+        notifOutTm.text = body
+        var behind = root.notifs.length - (root.notifs.indexOf(n) >= 0 ? 1 : 0)
+        var room = root.notifMaxWidth - 86 - (behind > 0 ? 32 : 0)
+                 - Math.min(Math.ceil(notifTitleTm.advanceWidth), (root.notifMaxWidth - 58) * 0.55)
+        var width = notifOutTm.advanceWidth
+        // A critical one is a warning; it is shown as it was sent.
+        return { body: body, room: room, perChar: body.length > 0 ? width / body.length : 6,
+                 over: body !== "" && width > room && n.urgency !== NotificationUrgency.Critical }
     }
     readonly property string notifSystem: "You compress a desktop notification into one short line for a small status pill. Write at most %1 words. "
         + "Keep the numbers, times, dates, amounts, codes and names that matter exactly as written, and keep any 'not', 'can't' or 'failed'. "
@@ -481,6 +526,7 @@ PanelWindow {
     ]
     Process {
         id: notifAsk
+        property var n: null            // the notification being rewritten
         property int forId: -1
         property string title: ""
         property string of: ""          // the body being rewritten
@@ -495,20 +541,23 @@ PanelWindow {
     Timer { id: notifAgain; interval: 30; onTriggered: { if (notifAsk.running) restart(); else root.notifSend() } }
 
     function notifSummarise() {
-        var n = root.notif
-        if (!root.notifSummaries || !n) return
+        if (!root.notifSummaries) return
         if (notifAsk.running || notifAgain.running) return     // notifAnswer comes back here
-        // A critical one is a warning; it is shown as it was sent.
-        if (n.urgency === NotificationUrgency.Critical) return
-        var body = root.notifBody
+        var n = root.notifHeld.length > 0 ? root.notifHeld[0] : root.notif
+        if (!n) return
+        var fit = root.notifFit(n)
         var had = root.notifShort[n.id]
-        if (body === "" || (had && had.of === body)) return
-        if (notifBodyTm.advanceWidth <= root.notifBodyRoom) return
+        if ((had && had.of === fit.body) || !fit.over) {
+            // Nothing to ask for. If it was being held, let it through and go on to the next.
+            if (root.notifHeld.length > 0) { root.notifRelease(n); notifNext.restart() }
+            return
+        }
+        notifAsk.n = n
         notifAsk.forId = n.id
         notifAsk.title = String(n.summary || n.appName || "")
-        notifAsk.of = body
-        notifAsk.room = root.notifBodyRoom
-        notifAsk.perChar = notifBodyTm.advanceWidth / body.length
+        notifAsk.of = fit.body
+        notifAsk.room = fit.room
+        notifAsk.perChar = fit.perChar
         notifAsk.first = ""
         root.notifSend()
     }
@@ -529,7 +578,7 @@ PanelWindow {
                 + " words: drop the least important detail, keep the figures that matter." })
         }
         // argv, never a shell string: the body is somebody else's text.
-        notifAsk.command = ["curl", "-sf", "--max-time", "6", "-H", "Content-Type: application/json", "--data-binary",
+        notifAsk.command = ["curl", "-sf", "--max-time", "5", "-H", "Content-Type: application/json", "--data-binary",
             JSON.stringify({ model: root.notifModel, stream: false, think: false, keep_alive: "2m", messages: msgs,
                              options: { temperature: 0, num_predict: 60, num_ctx: 1024, stop: ["\n", "  "] } }),
             "http://127.0.0.1:11434/api/chat"]
@@ -562,10 +611,16 @@ PanelWindow {
                 ok = false
             }
         }
-        var m = Object.assign({}, root.notifShort)
-        m[notifAsk.forId] = { of: orig, text: ok ? out : "" }
-        root.notifShort = m
-        notifNext.restart()     // the head may have changed while this one ran
+        // Unless its sender closed it while this ran.
+        var n = notifAsk.n
+        notifAsk.n = null
+        if (root.notifHeld.indexOf(n) >= 0 || root.notifs.indexOf(n) >= 0) {
+            var m = Object.assign({}, root.notifShort)
+            m[notifAsk.forId] = { of: orig, text: ok ? out : "" }
+            root.notifShort = m
+            root.notifRelease(n)    // if it was waiting: now it arrives, whole
+        }
+        notifNext.restart()         // the next one held, or a new head
     }
 
     // The icon to draw: the notification's own image, else the sending app's icon.
@@ -629,6 +684,8 @@ PanelWindow {
         function notifs(): string { return root.notifs.length + " " + (root.notif ? root.notif.summary : "-") }
         // What the pill's body reads, and whether it is the sender's text or a rewrite.
         function body(): string { return (root.notifIsShort ? "rewritten: " : "original: ") + root.notifShown }
+        // How many are being held back for their rewrite.
+        function held(): string { return String(root.notifHeld.length) }
         // Grab the island to a PNG. A plain screenshot of the top of the screen
         // is blocked whenever any window is fullscreen; this is not.
         // Why the machine is being kept awake, if it is.
