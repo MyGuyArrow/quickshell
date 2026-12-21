@@ -1,0 +1,19 @@
+#!/bin/bash
+# gpu-busy — one line on who else is using the NVIDIA card, for Island.qml:
+#
+#   <MiB of video memory held by everything except Ollama's own model>
+#   <highest GPU load, in percent, of any one such process> <that process's name>
+#   <number of Steam games running>
+#
+# The island keeps its notification model loaded only while this stays quiet.
+# Ollama's runner is told apart by its executable, not its name: a llama-server
+# started by hand is somebody else wanting the card.
+steam=$(pgrep -fc 'SteamLaunch AppId=' || true)
+nvidia-smi pmon -c 1 -s um 2>/dev/null | awk -v steam="${steam:-0}" '
+  $1 ~ /^#/ { next }
+  { exe = ""; cmd = "readlink /proc/" $2 "/exe 2>/dev/null"; cmd | getline exe; close(cmd)
+    if (exe == "/usr/lib/ollama/llama-server") next
+    seen = 1
+    mb += ($10 == "-" ? 0 : $10)
+    sm = ($4 == "-" ? 0 : $4); if (sm + 0 > top + 0 || who == "") { top = sm; who = $12 } }
+  END { if (seen || NR > 0) printf "%d %d %s %d\n", mb, top, (who == "" ? "-" : who), steam }'

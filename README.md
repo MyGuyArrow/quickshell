@@ -31,12 +31,28 @@ The island owns `org.freedesktop.Notifications`, so turn off Omarchy's plugin by
 qs ipc call island osd …
 ```
 
+A notification that reaches the pill plays the freedesktop `message.oga` through `pw-play` (`dialog-warning.oga` when critical); `notifSounds` at the top of `Island.qml` switches that off.
+
+## Notification summaries
+
+A notification too long for the pill is rewritten to fit by a small model running on this machine; nothing is sent anywhere. It is held back until the rewrite is ready (about half a second), then shown whole. It needs [Ollama](https://ollama.com) running for the user and the model pulled:
+
+```sh
+ollama pull granite4.1:3b
+systemctl --user enable --now ollama   # a user unit that runs `ollama serve`
+```
+
+The model is used only on mains power and only while nothing else wants the graphics card: a Steam game, other programs holding 3 GB of video memory, or one process loading the card heavily (`gpu-busy` reads this every five seconds). While both hold, the model stays loaded (about 2.3 GB of video memory); otherwise it is unloaded and long notifications are cut off. `qs ipc call island model` says which.
+
+Without it the island works as before and long notifications are cut off. `notifSummaries` and `notifModel` at the top of `Island.qml` switch it off or change the model.
+
 ## Files
 
 | | |
 |---|---|
 | `shell.qml` | picks the screen and builds the island on it |
 | `Island.qml` | the island |
+| `gpu-busy` | what else is using the graphics card, for the summary model |
 | `Calendar.qml`, `RoundedImage.qml` | components |
 | `PRODUCT.md`, `DESIGN.md` | what it is for and the design system |
 | `test-island.py` | end-to-end checks against the running island |

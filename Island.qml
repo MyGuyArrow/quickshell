@@ -54,6 +54,11 @@ PanelWindow {
     // model runs under the user's ollama.service on 127.0.0.1, and if that is down
     // nothing is held at all. The sender's own words are always in the centre
     // panel's list.
+    //
+    // The model is used on mains power only, and only while nothing else wants the
+    // graphics card (notifModelOk). While both hold it is kept loaded, so a rewrite
+    // takes half a second; the moment either fails it is unloaded and long
+    // notifications are simply cut off.
     readonly property bool notifSummaries: true
     readonly property string notifModel: "granite4.1:3b"
     property var notifShort: ({})             // notification id -> { of: the body it rewrote, text: the rewrite, "" if refused }
@@ -61,6 +66,28 @@ PanelWindow {
     readonly property bool notifIsShort: !!notifShortFor && notifShortFor.of === notifBody && notifShortFor.text !== ""
     readonly property string notifShown: notifIsShort ? notifShortFor.text : notifBody
     readonly property int notifHoldMs: 6000
+    readonly property bool onMains: !UPower.onBattery
+    // Somebody else wants the card: a Steam game is running, or everything but the
+    // model holds gpuOtherMb of video memory, or one process has been at
+    // gpuOtherPct for three readings (15 s). The desktop itself draws on this card
+    // and idles around 20 to 40 percent, so the figures are well above that. It
+    // counts as free again after a minute of quiet readings.
+    readonly property int gpuOtherMb: 3000
+    readonly property int gpuOtherPct: 60
+    property bool gpuKnown: false             // a reading has come in since mains power returned
+    property bool gpuBusy: false
+    property string gpuBusyWhy: ""
+    property int gpuHot: 0
+    property int gpuCalm: 0
+    readonly property bool notifModelOk: notifSummaries && onMains && gpuKnown && !gpuBusy
+    onOnMainsChanged: if (!onMains) { gpuKnown = false; gpuBusy = false; gpuBusyWhy = ""; gpuHot = 0; gpuCalm = 0 }
+    onNotifModelOkChanged: {
+        if (notifModelOk) return                // notifWarm loads it
+        root.notifModelUnload()
+        // Whatever was waiting for a rewrite arrives now, cut off.
+        var held = root.notifHeld.slice()
+        for (var i = 0; i < held.length; i++) root.notifRelease(held[i])
+    }
     property var notifHeld: []                // arrived, too long, waiting for their rewrite; oldest first
     property var notifHeldAt: ({})            // notification id -> when it arrived, in ms
     onNotifChanged: notifNext.restart()
@@ -361,7 +388,7 @@ PanelWindow {
             n.tracked = true
             n.closed.connect(function() { root.notifClose(n, false) })
             // Too long for the pill: it waits for its rewrite, off screen.
-            if (root.notifSummaries && root.notifFit(n).over) {
+            if (root.notifModelOk && root.notifFit(n).over) {
                 root.notifHeldAt[n.id] = Date.now()
                 root.notifHeld = root.notifHeld.concat([n])
                 notifNext.restart()
@@ -540,8 +567,51 @@ PanelWindow {
     Timer { id: notifNext; interval: 30; onTriggered: root.notifSummarise() }
     Timer { id: notifAgain; interval: 30; onTriggered: { if (notifAsk.running) restart(); else root.notifSend() } }
 
+    // Keeping the model loaded. Ollama is told to keep it for notifKeep and that
+    // is renewed every four minutes, rather than "for ever": if the island dies
+    // the model still leaves the card within ten minutes. The same options as the
+    // rewrites use, or Ollama would reload it for them.
+    readonly property string notifKeep: "10m"
+    function notifModelCall(proc, keep) {
+        if (proc.running) return
+        proc.command = ["curl", "-sf", "--max-time", "20", "-o", "/dev/null", "-H", "Content-Type: application/json", "--data-binary",
+            JSON.stringify({ model: root.notifModel, keep_alive: keep, options: { num_ctx: 1024 } }),
+            "http://127.0.0.1:11434/api/generate"]
+        proc.running = true
+    }
+    Process { id: notifLoader }
+    Process { id: notifUnloader }
+    function notifModelUnload() { root.notifModelCall(notifUnloader, 0) }
+    Timer {
+        id: notifWarm
+        interval: 240000; repeat: true; triggeredOnStart: true; running: root.notifModelOk
+        onTriggered: root.notifModelCall(notifLoader, root.notifKeep)
+    }
+    // Who else is on the card: see gpu-busy. Read only on mains power.
+    Process {
+        id: gpuProbe
+        command: [Quickshell.env("HOME") + "/.config/quickshell/gpu-busy"]
+        stdout: StdioCollector { onStreamFinished: root.gpuRead(text) }
+    }
+    Timer {
+        interval: 5000; repeat: true; triggeredOnStart: true; running: root.notifSummaries && root.onMains
+        onTriggered: if (!gpuProbe.running) gpuProbe.running = true
+    }
+    function gpuRead(text) {
+        var f = text.trim().split(/\s+/)
+        if (f.length < 4 || !root.onMains) return       // no reading: the model stays as it is, unused until one comes
+        var mb = parseInt(f[0]), pct = parseInt(f[1]), steam = parseInt(f[3]) > 0
+        root.gpuHot = pct >= root.gpuOtherPct ? root.gpuHot + 1 : 0
+        var why = steam ? "a Steam game is running"
+                : mb >= root.gpuOtherMb ? "other programs hold " + mb + " MiB of video memory"
+                : root.gpuHot >= 3 ? f[2] + " is using " + pct + "% of the card" : ""
+        if (why !== "") { root.gpuCalm = 0; root.gpuBusyWhy = why; root.gpuBusy = true }
+        else if (root.gpuBusy && ++root.gpuCalm >= 12) { root.gpuBusy = false; root.gpuBusyWhy = "" }
+        root.gpuKnown = true
+    }
+
     function notifSummarise() {
-        if (!root.notifSummaries) return
+        if (!root.notifModelOk) return
         if (notifAsk.running || notifAgain.running) return     // notifAnswer comes back here
         var n = root.notifHeld.length > 0 ? root.notifHeld[0] : root.notif
         if (!n) return
@@ -579,7 +649,7 @@ PanelWindow {
         }
         // argv, never a shell string: the body is somebody else's text.
         notifAsk.command = ["curl", "-sf", "--max-time", "5", "-H", "Content-Type: application/json", "--data-binary",
-            JSON.stringify({ model: root.notifModel, stream: false, think: false, keep_alive: "2m", messages: msgs,
+            JSON.stringify({ model: root.notifModel, stream: false, think: false, keep_alive: root.notifKeep, messages: msgs,
                              options: { temperature: 0, num_predict: 60, num_ctx: 1024, stop: ["\n", "  "] } }),
             "http://127.0.0.1:11434/api/chat"]
         notifAsk.running = true
@@ -611,6 +681,9 @@ PanelWindow {
                 ok = false
             }
         }
+        // Mains power went, or the card was wanted, while this ran: the request
+        // will have loaded the model again behind the unload.
+        if (!root.notifModelOk) root.notifModelUnload()
         // Unless its sender closed it while this ran.
         var n = notifAsk.n
         notifAsk.n = null
@@ -686,6 +759,14 @@ PanelWindow {
         function body(): string { return (root.notifIsShort ? "rewritten: " : "original: ") + root.notifShown }
         // How many are being held back for their rewrite.
         function held(): string { return String(root.notifHeld.length) }
+        // Whether the summary model is in use, and if not, why.
+        function model(): string {
+            return !root.notifSummaries ? "off: switched off"
+                 : !root.onMains ? "off: on battery"
+                 : !root.gpuKnown ? "waiting for a reading of the graphics card"
+                 : root.gpuBusy ? "off: " + root.gpuBusyWhy
+                 : "on: " + root.notifModel + ", kept loaded"
+        }
         // Grab the island to a PNG. A plain screenshot of the top of the screen
         // is blocked whenever any window is fullscreen; this is not.
         // Why the machine is being kept awake, if it is.
