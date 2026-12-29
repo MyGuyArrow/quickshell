@@ -2,11 +2,12 @@
 
 A Dynamic Island for [Quickshell](https://quickshell.org) on Hyprland ([Omarchy](https://omarchy.org)). It replaces the Omarchy bar, OSD and panels.
 
-Three shapes sit at the top of the screen:
+Three shapes sit at the top of the screen, and a fourth on its own in the right-hand corner:
 
 - **Left dot: media.** Hover to open the player.
 - **Centre pill: workspaces, clock, tray.** Hover for a bigger time, the month calendar, weather and a keep-awake switch. The second page holds notifications and do-not-disturb.
 - **Right dot: battery and connectivity.** Hover for Wi‑Fi, Bluetooth, audio devices, screen and keyboard brightness, fan profile, lid LEDs, refresh rate, dGPU power and power actions.
+- **Corner dot: the AI pet.** Asleep when no agent is working, trotting while one is, waving when one needs an answer. Its ring is the slowest task that can be measured. Hover for every agent, what it is doing, and the progress and time left of what it has running.
 
 When a panel opens it turns into macOS Tahoe-style glass. Its colours come from the active Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml`), in both light and dark mode.
 
@@ -22,6 +23,18 @@ It needs Quickshell 0.3+, SF Pro Text and JetBrainsMono Nerd Font.
 The controls call ordinary command-line tools: `nmcli`, `brightnessctl` and `powerprofilesctl`. Some controls are specific to the ASUS ROG Zephyrus G16 and hide or do nothing on other machines: `asusctl` for the Slash LEDs, `/usr/local/bin/dgpu`, and the `fanstat` / `refresh-rate` helpers.
 
 Weather comes from wttr.in. To add extra places, list them one per line in `weather-places`.
+
+## AI pet
+
+`ai-tasks` reads Claude Code's own session files, the output of its background tasks, and `herdr agent list` for Codex, Hermes and the rest. Nothing leaves the machine.
+
+A time left appears only where there is something to measure: a background task whose output prints a percentage that rises (`curl`, `hf download`, `ninja`, most builds), or a download whose size it has been told:
+
+```sh
+ai-tasks watch <background task id, or any name> <total bytes> <file or glob>
+```
+
+Anything else shows how long it has been going. An agent thinking has no measurable end.
 
 ## Notifications
 
@@ -53,9 +66,11 @@ Without it the island works as before and long notifications are cut off. `notif
 | `shell.qml` | picks the screen and builds the island on it |
 | `Island.qml` | the island |
 | `gpu-busy` | what else is using the graphics card, for the summary model |
-| `Calendar.qml`, `RoundedImage.qml` | components |
+| `ai-tasks` | what the AI agents are doing, for the pet |
+| `Calendar.qml`, `Pet.qml`, `RoundedImage.qml` | components |
 | `PRODUCT.md`, `DESIGN.md` | what it is for and the design system |
 | `test-island.py` | end-to-end checks against the running island |
+| `test-ai-tasks.py` | checks of `ai-tasks` against a made-up home folder |
 
 ## Credits
 

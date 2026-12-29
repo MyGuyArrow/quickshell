@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""What the AI agents on this machine are doing, for the island's pet.
+
+    ai-tasks                        a JSON line now, and another whenever it changes
+    ai-tasks watch KEY BYTES PATH   say how big a download will be, so it gets a
+                                    bar and a time. KEY is a background task's id,
+                                    or any name; PATH may be a glob.
+
+Read from this machine only: Claude Code's own session and job files, the output
+of its background tasks, and `herdr agent list` for Codex, Hermes and the rest.
+
+A time left is given only for something that can be measured: a background task
+whose output prints a percentage that is seen to rise, or a file given to
+`watch`. An agent thinking has no measurable end, so it gets its elapsed time.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CLAUDE = HOME + "/.claude"
+WATCH = HOME + "/.local/state/island/watch"
+RECENT = 600     # seconds a finished session stays on the list
+WINDOW = 240     # seconds of history the pace is taken from
+STALL = 180      # seconds without progress before it counts as stalled; big downloads write a minute apart
+NOT_STARTED = "send a prompt to start"   # an open session nobody has typed in yet
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def ms(iso):
+    try:
+        return int(time.mktime(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone) * 1000
+    except (TypeError, ValueError):
+        return 0
+
+
+def line(text, n=160):
+    return re.sub(r"\s+", " ", re.sub(r"[*`#]", "", str(text or ""))).strip()[:n]
+
+
+def gb(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+class Track:
+    """Progress from 0 to 1, and the time left at the pace of the last few minutes.
+
+    Only changes are kept. Downloaders write in bursts, and measuring from one
+    burst to another gives the true pace where measuring to now would not.
+    """
+
+    def __init__(self, since=None):
+        self.since, self.s, self.grew = since, [], False
+
+    def add(self, now, v):
+        if self.s and v < self.s[-1][1]:
+            self.s, self.since, self.grew = [], None, False      # a new stage began
+        if not self.s or v > self.s[-1][1]:
+            self.grew = bool(self.s)
+            self.s.append((now, v))
+        while len(self.s) > 2 and self.s[1][0] < now - WINDOW:
+            self.s.pop(0)
+
+    def pace(self):
+        (t0, v0), (t1, v1) = self.s[0], self.s[-1]
+        if t1 - t0 >= 10:
+            return (v1 - v0) / (t1 - t0)
+        # Too little history: the average since it started will do until there is.
+        return v1 / (t1 - self.since) if self.since and t1 - self.since >= 10 else 0
+
+    def stalled(self, now):
+        return now - self.s[-1][0] > STALL
+
+    def eta(self, now):
+        p = self.pace()
+        if p <= 0 or self.stalled(now):
+            return -1
+        return max(0, round((1 - self.s[-1][1]) / p - (now - self.s[-1][0])))
+
+
+def percent(path):
+    """The last percentage, or [12/40], printed in a task's output."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            text = f.read().decode("utf8", "replace")
+    except OSError:
+        return None
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    for l in reversed([x for x in re.split(r"[\r\n]+", text) if x.strip()][-4:]):
+        m = re.findall(r"(\d{1,3}(?:\.\d+)?) ?%", l)
+        if m:
+            return min(1, float(m[-1]) / 100)
+        m = re.search(r"\[ *(\d+)/(\d+)\]", l)
+        if m and int(m[2]) > 1:
+            return min(1, int(m[1]) / int(m[2]))
+        # curl's meter: percent, total, percent, received, with no % sign.
+        m = re.match(r" *(\d{1,3}) +\d[\d.]*[kMGTP]? +\d{1,3} +\d[\d.]*[kMGTP]? +\d", l)
+        if m:
+            return min(1, int(m[1]) / 100)
+    return None
+
+
+labels = {}      # task id -> (description, when it was looked up)
+
+
+def label(sid, tid, fallback):
+    """The description Claude gave the task; the job file holds only its command."""
+    got = labels.get(tid)
+    if got and (got[0] or time.time() - got[1] < 30):
+        return got[0] or fallback
+    found = None
+    for path in glob.glob(f"{CLAUDE}/projects/*/{sid}.jsonl") + glob.glob(f"{CLAUDE}/projects/*/{sid}/subagents/*.jsonl"):
+        use, uses, start = None, {}, line(fallback, 80)
+        with open(path, errors="replace") as f:
+            for l in f:
+                if '"tool_use"' in l and '"description"' in l:
+                    try:
+                        for c in json.loads(l)["message"]["content"]:
+                            if c.get("type") == "tool_use":
+                                uses[c["id"]] = c["input"].get("description")
+                                # Still in the foreground: no result names its id yet, so go by the command.
+                                if line(c["input"].get("command"), 80) == start:
+                                    use = c["id"]
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        pass
+                # The first to name it is its own; later ones may only be talking about it.
+                elif not use and "ID: " + tid in l and '"tool_result"' in l:
+                    m = re.search(r'"tool_use_id":"([^"]+)"', l)
+                    use = m[1] if m else use
+        found = uses.get(use)
+        if found:
+            break
+    labels[tid] = (found, time.time())
+    return found or fallback
+
+
+tracks = {}      # task key -> Track
+
+
+def measure(key, since, now, watch, output):
+    """Progress, seconds left (-1 unknown) and a note, or nothing if unmeasured."""
+    if watch:
+        sizes = [os.path.getsize(p) for p in glob.glob(watch["path"]) if os.path.isfile(p)]
+        t = tracks.setdefault(key, Track(since))
+        if sizes:
+            t.add(now, min(1, max(sizes) / watch["total"]))
+        elif not t.s:
+            return {}
+        v = t.s[-1][1]
+        if v >= 0.999 or (not sizes and v > 0.9):
+            return {"pct": 1, "eta": -1, "note": "Downloaded, finishing up"}
+        speed = "stalled" if t.stalled(now) else f"{t.pace() * watch['total'] / 1e6:.0f} MB/s" if t.pace() else ""
+        note = f"{gb(v * watch['total'])} of {gb(watch['total'])}" + (" · " + speed if speed else "")
+        return {"pct": round(v, 4), "eta": t.eta(now), "note": note}
+    v = percent(output)
+    if v is None:
+        return {}
+    t = tracks.setdefault(key, Track(since))
+    t.add(now, v)
+    # A lone percentage may be a coverage figure or a disk; a bar is one that rises.
+    if not t.grew:
+        return {}
+    return {"pct": round(v, 4), "eta": t.eta(now), "note": "No progress lately" if t.stalled(now) else ""}
+
+
+def alive(s):
+    try:
+        with open(f"/proc/{s['pid']}/stat") as f:
+            start = f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, KeyError, IndexError):
+        return False
+    return s.get("procStart") in (None, start)     # the pid may since be somebody else's
+
+
+def watches():
+    return {os.path.basename(p)[:-5]: load(p) for p in glob.glob(WATCH + "/*.json")}
+
+
+ended = {}       # interactive session -> when it went quiet; they keep no job file
+was_busy = set()
+
+
+def claude(now, watched, stuck):
+    for path in glob.glob(CLAUDE + "/sessions/*.json"):
+        s = load(path)
+        if not alive(s):
+            continue
+        sid = s.get("sessionId", "")
+        job = load(f"{CLAUDE}/jobs/{s['jobId']}/state.json") if s.get("jobId") else {}
+        tasks = []
+        for f in job.get("fan") or []:
+            tid, since = f.get("id", ""), f.get("startedAt")
+            out = next(iter(glob.glob(f"/tmp/claude-{os.getuid()}/*/{sid}/tasks/{tid}.output")), "")
+            tasks.append({"label": line(label(sid, tid, f.get("label"))), "since": since,
+                          **measure(tid, since and since / 1000, now, watched.pop(tid, None), out)})
+        tasks.sort(key=lambda t: "pct" not in t)      # the panel shows four: measured ones first
+        row = {"name": line(s.get("name") or "Claude", 60), "tasks": tasks, "since": s.get("statusUpdatedAt")}
+        needs = job.get("needs") if job.get("tempo") == "blocked" else None
+        if sid in stuck or row["name"] in stuck:
+            yield {**row, "state": "ask", "detail": "Stopped at a question in its terminal"}
+            continue
+        if s.get("status") == "busy":
+            was_busy.add(sid)
+            ended.pop(sid, None)
+            yield {**row, "state": "busy", "detail": line(job.get("detail") or "Working")}
+            continue
+        if sid in was_busy:
+            was_busy.discard(sid)
+            ended[sid] = now
+        if needs and needs != NOT_STARTED:
+            yield {**row, "state": "ask", "detail": line(needs)}
+        elif tasks:
+            yield {**row, "state": "waiting", "detail": "Waiting on what is running below"}
+        elif job.get("state") in ("done", "failed"):
+            if now - ms(job.get("updatedAt")) / 1000 < RECENT:
+                yield {**row, "state": job["state"], "detail": line((job.get("output") or {}).get("result") or job.get("detail"))}
+        elif now - ended.get(sid, 0) < RECENT:
+            yield {**row, "state": "done", "detail": "Finished its turn"}
+
+
+others = {"at": 0, "list": [], "since": {}}
+
+
+def panes(now):
+    """Every agent herdr can see in its panes, asked for every five seconds."""
+    if now - others["at"] > 5 and shutil.which("herdr"):
+        others["at"] = now
+        try:
+            out = subprocess.run(["herdr", "agent", "list"], capture_output=True, text=True, timeout=3).stdout
+            others["list"] = json.loads(out)["result"]["agents"]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            others["list"] = []
+    return others["list"]
+
+
+def stuck_claudes(now):
+    """Claude's own files do not say it is stopped at a permission prompt; herdr does."""
+    for a in panes(now):
+        if a.get("agent") == "claude" and a.get("agent_status") == "blocked":
+            yield (a.get("agent_session") or {}).get("value")
+            yield a.get("terminal_title_stripped")
+
+
+def herdr(now):
+    """Agents other than Claude."""
+    for a in panes(now):
+        state = {"working": "busy", "blocked": "ask"}.get(a.get("agent_status"))
+        if a.get("agent") in (None, "claude"):
+            continue
+        if not state:
+            others["since"].pop(a["pane_id"], None)
+            continue
+        since = others["since"].setdefault(a["pane_id"], int(now * 1000))
+        yield {"name": a["agent"].capitalize(), "state": state, "since": since, "tasks": [],
+               "detail": line(a.get("terminal_title_stripped") or "Working")}
+
+
+def snapshot():
+    now, watched = time.time(), watches()
+    rows = [*claude(now, watched, set(stuck_claudes(now))), *herdr(now)]
+    for key, w in watched.items():          # given to `watch` but not one of Claude's tasks
+        t = tracks.get(key)
+        m = measure(key, None, now, w, "") if w.get("total") and w.get("path") else {}
+        if m.get("pct", 1) >= 1 or (t and now - t.s[-1][0] > RECENT):
+            os.path.exists(f"{WATCH}/{key}.json") and os.unlink(f"{WATCH}/{key}.json")
+            continue
+        rows.append({"name": key, "state": "waiting", "detail": "", "since": w.get("since"),
+                     "tasks": [{"label": "Downloading", "since": w.get("since"), **m}]})
+    order = ["ask", "busy", "waiting", "failed", "done"]
+    rows.sort(key=lambda r: order.index(r["state"]))
+    timed = [t for r in rows for t in r["tasks"] if "pct" in t]
+    slowest = max(timed, key=lambda t: t["eta"], default={})
+    states = {r["state"] for r in rows}
+    return {"mood": "ask" if "ask" in states else "work" if states & {"busy", "waiting"} else "sleep",
+            "pct": slowest.get("pct", -1), "eta": slowest.get("eta", -1), "rows": rows}
+
+
+def main():
+    if sys.argv[1:2] == ["watch"]:
+        if len(sys.argv) != 5 or not sys.argv[3].isdigit() or "/" in sys.argv[2]:
+            sys.exit("usage: ai-tasks watch KEY BYTES PATH")
+        os.makedirs(WATCH, exist_ok=True)
+        with open(f"{WATCH}/{sys.argv[2]}.json", "w") as f:
+            json.dump({"total": int(sys.argv[3]), "path": os.path.abspath(os.path.expanduser(sys.argv[4])),
+                       "since": int(time.time() * 1000)}, f)
+        return
+    last, parent = None, os.getppid()
+    while os.getppid() == parent:       # the island went away: go with it
+        snap = snapshot()
+        out = json.dumps(snap, separators=(",", ":"))
+        if out != last:
+            print(out, flush=True)
+            last = out
+        time.sleep(2 if snap["rows"] else 4)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass

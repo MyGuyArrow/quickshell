@@ -19,13 +19,14 @@ PanelWindow {
 
     // ---- state ------------------------------------------------------------
     property bool mediaNotify: false          // media view, shown briefly when a track starts
-    property string panel: ""                 // which island is open: "" | "media" | "centre" | "hw"
+    property string panel: ""                 // which island is open: "" | "media" | "centre" | "hw" | "pet"
     property string osd: ""                   // "" | "volume" | "brightness" | "kbd"
     property string page: ""                  // page inside the hardware panel: "" home | wifi | bluetooth | audio | power | fans | slash | display
 
     readonly property bool mediaOpen: panel === "media"
     readonly property bool centreOpen: panel === "centre"
     readonly property bool hwOpen: panel === "hw"
+    readonly property bool petOpen: panel === "pet"
     readonly property bool control: panel !== ""
     // The centre pill is busy whenever something has taken it over.
     readonly property bool centreBusy: osd !== "" || notif !== null || centreOpen || voice !== ""
@@ -269,12 +270,16 @@ PanelWindow {
     // Hovering one island while another is open swaps them, so the cursor can
     // walk the row without having to close anything on the way.
     property string hoverTarget: ""
-    readonly property bool anyHovered: mediaHover.hovered || centreHover.hovered || hwHover.hovered
+    readonly property bool anyHovered: mediaHover.hovered || centreHover.hovered || hwHover.hovered || petHover.hovered
     function hoverChanged(which, hovered) {
         if (hovered) {
             hoverClose.stop()
             if (root.panel !== which) { root.hoverTarget = which; hoverOpen.restart() }
-        } else {
+            else hoverOpen.stop()
+        // A jump straight to another island says "entered" before "left", so a
+        // leave only counts when nothing is hovered now. Asked of the handlers:
+        // anyHovered has not caught up yet when this runs.
+        } else if (![mediaHover, centreHover, hwHover, petHover].some(function(h) { return h.hovered })) {
             hoverOpen.stop()
             if (root.panel !== "") hoverClose.restart()
         }
@@ -718,9 +723,11 @@ PanelWindow {
         function osd(kind: string): void { root.showOsd(kind) }
         function toggle(): void { root.openIsland(root.hwOpen ? "" : "hw") }
         function toggleVisible(): void { root.openIsland(""); root.hiddenMode = !root.hiddenMode }
-        // "media" | "centre" | "hw", or "" to close.
+        // "media" | "centre" | "hw" | "pet", or "" to close.
         function panel(which: string): void { root.openIsland(which) }
-        function state(): string { return "panel=" + (root.panel === "" ? "-" : root.panel) + " page=" + (root.page === "" ? "-" : root.page) + " hover=" + (mediaHover.hovered ? "media" : centreHover.hovered ? "centre" : hwHover.hovered ? "hw" : "-") }
+        function state(): string { return "panel=" + (root.panel === "" ? "-" : root.panel) + " page=" + (root.page === "" ? "-" : root.page) + " hover=" + (mediaHover.hovered ? "media" : centreHover.hovered ? "centre" : hwHover.hovered ? "hw" : petHover.hovered ? "pet" : "-") }
+        // What the pet knows: its mood, how many tasks, and the slowest one's progress.
+        function pet(): string { return root.ai.mood + " rows=" + root.ai.rows.length + " pct=" + root.ai.pct + " eta=" + root.ai.eta }
         function page(name: string): void {
             if (name === "calendar" || name === "notifications" || name === "weather") {
                 root.openIsland("centre")
@@ -827,6 +834,33 @@ PanelWindow {
         onExited: { root.voice = ""; voxRetry.restart() }
     }
     Timer { id: voxRetry; interval: 3000; onTriggered: voxFollow.running = true }
+
+    // What the AI agents are doing, one JSON line per change: see ai-tasks.
+    property var ai: ({ mood: "sleep", pct: -1, eta: -1, rows: [] })
+    readonly property int aiFinished: ai.rows.filter(function(r) { return r.state === "done" }).length
+    onAiFinishedChanged: if (aiFinished > aiFinishedWas) petDot.hop()
+    property int aiFinishedWas: 0
+    Process {
+        id: aiFollow
+        command: [Quickshell.shellDir + "/ai-tasks"]
+        running: true
+        stdout: SplitParser {
+            onRead: function(line) {
+                try { var v = JSON.parse(line) } catch (e) { return }
+                root.aiFinishedWas = root.aiFinished
+                root.ai = v
+            }
+        }
+        onExited: { root.ai = { mood: "sleep", pct: -1, eta: -1, rows: [] }; aiRetry.restart() }
+    }
+    Timer { id: aiRetry; interval: 5000; onTriggered: aiFollow.running = true }
+    // Seconds as "18 min" or "1 h 20 min". Never finer: an estimate is not that good.
+    function span(sec) {
+        var m = Math.round(sec / 60)
+        return m < 1 ? "under a minute" : m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + m % 60 + " min" : "")
+    }
+    // How long since a moment in ms. Reads the clock so that it moves with it.
+    function ago(at) { return at ? root.span(Math.max(0, (Math.max(clock.date.getTime(), Date.now()) - at) / 1000)) : "" }
 
     // Mic level for the voice band, only while recording. This mic idles
     // around -14 dBFS (fans), so a fixed scale reads silence as loud: the floor
@@ -1196,21 +1230,23 @@ PanelWindow {
 
     // One region per island, not the row: the row's bounding box would swallow
     // clicks in the empty space beside an open panel.
-    // Hidden and not yet revealed, only the 1px screen edge above the row
-    // listens; touching it reveals the islands and swaps in the full mask.
+    // Hidden and not yet revealed, only the 1px screen edge above the row and
+    // the pet listens; touching it reveals the islands and swaps in the full mask.
     mask: hiddenMode && !revealed ? edgeMask : islandMask
-    property Region edgeMask: Region { item: edgeLine }
+    property Region edgeMask: Region { item: edgeLine; regions: [ Region { item: petEdgeLine } ] }
     property Region islandMask: Region {
-        // Explicitly empty, then three islands unioned into it. The window is
-        // 760px of transparent nothing; only these three shapes may take a click.
+        // Explicitly empty, then the islands unioned into it. The window is
+        // 760px of transparent nothing; only these shapes may take a click.
         width: 0; height: 0
         intersection: Intersection.Combine
         regions: [
             // The gap above the row, so a cursor coming down off the edge stays inside.
             Region { item: edgeStrip; intersection: Intersection.Combine },
+            Region { item: petEdgeStrip; intersection: Intersection.Combine },
             Region { item: mediaAura.hit; intersection: Intersection.Combine },
             Region { item: centreAura.hit; intersection: Intersection.Combine },
-            Region { item: hwAura.hit; intersection: Intersection.Combine }
+            Region { item: hwAura.hit; intersection: Intersection.Combine },
+            Region { item: petAura.hit; intersection: Intersection.Combine }
         ]
     }
 
@@ -1295,7 +1331,7 @@ PanelWindow {
         PauseAnimation { duration: 450 }
         NumberAnimation { target: root; property: "glow"; to: 0; duration: 700; easing.type: Easing.InOutQuad }
     }
-    readonly property bool revealHold: edgeHover.hovered || anyHovered || control || voice !== ""
+    readonly property bool revealHold: edgeHover.hovered || petEdgeHover.hovered || anyHovered || control || voice !== ""
     onRevealHoldChanged: if (revealHold) { unreveal.stop(); revealed = true } else unreveal.restart()
     Timer { id: unreveal; interval: 150; onTriggered: root.revealed = false }
 
@@ -1305,6 +1341,14 @@ PanelWindow {
         height: root.hiddenMode ? islandRow.anchors.topMargin : 0
         HoverHandler { id: edgeHover }
         Item { id: edgeLine; width: parent.width; height: 1 }
+    }
+    // The same over the pet, out to the very corner: a pointer thrown there lands.
+    Item {
+        id: petEdgeStrip
+        x: petCorner.x; width: parent.width - x
+        height: root.hiddenMode ? petCorner.anchors.topMargin : 0
+        HoverHandler { id: petEdgeHover }
+        Item { id: petEdgeLine; width: parent.width; height: 1 }
     }
 
     // ---- components ---------------------------------------------------------
@@ -1389,13 +1433,14 @@ PanelWindow {
     component IslandAura: Item {
         id: aura
         property Item island
+        property Item host: islandRow     // what the island sits in
         readonly property int pad: 40
         // Untransformed stand-in for the island's input region: a Region built
         // from the island itself is sized once through the collapse transform
         // (at scale 0 on reveal) and never refreshed, so hover went dead.
         property alias hit: hitBox
         Item { id: hitBox; x: aura.pad; y: aura.pad; width: aura.island.width; height: aura.island.height }
-        x: islandRow.x + island.x - pad; y: islandRow.y + island.y - pad
+        x: host.x + island.x - pad; y: host.y + island.y - pad
         width: island.width + 2 * pad; height: island.height + 2 * pad
         Rectangle {
             anchors.fill: parent; anchors.margins: aura.pad - 5
@@ -1852,10 +1897,12 @@ PanelWindow {
     // Three surfaces, not one. Media on the left, the clock in the middle,
     // battery and connectivity on the right. Each grows in place into its own
     // glass panel, and the Row keeps them adjacent so the two that stay
-    // collapsed are still on screen to hover across.
+    // collapsed are still on screen to hover across. The AI pet is a fourth,
+    // on its own in the corner of the screen: see petCorner.
     IslandAura { id: mediaAura; island: mediaIsland }
     IslandAura { id: centreAura; island: centreIsland }
     IslandAura { id: hwAura; island: hwIsland }
+    IslandAura { id: petAura; island: petIsland; host: petCorner }
 
     Row {
         id: islandRow
@@ -3152,6 +3199,174 @@ PanelWindow {
                 anchors.fill: parent
                 z: -2
                 onClicked: root.openIsland(root.hwOpen ? "" : "hw")
+            }
+        }
+    }
+
+    // ======================= CORNER — AI PET =======================
+    // Apart from the islands, at the right-hand end of the same band. It opens
+    // leftwards from the corner, and shows and hides on the row's own springs.
+    Item {
+        id: petCorner
+        anchors { top: parent.top; right: parent.right; topMargin: 10; rightMargin: 10 }
+        width: petIsland.width; height: petIsland.height
+        opacity: islandRow.opacity
+        transform: Scale {
+            origin.x: petCorner.width / 2; origin.y: -petCorner.anchors.topMargin
+            xScale: Math.max(0, islandRow.sx)
+            yScale: Math.max(0, islandRow.sy)
+        }
+
+        Rectangle {
+            id: petIsland
+            GlassRim { r: petIsland.radius; opacity: root.glow }
+
+            property real wTo: root.petOpen ? 340 : 40
+            property real hTo: root.petOpen ? petCol.implicitHeight + 28 : 40
+            property real rCap: 40
+            radius: Math.min(height / 2, rCap)
+            color: root.petOpen ? root.glass : root.pill
+            border.width: 1
+            border.color: root.petOpen ? root.edge : "transparent"
+            clip: true
+
+            SpringTo { target: petIsland; prop: "width"; to: petIsland.wTo; dampingRatio: root.petOpen ? root.springDamping : 1 }
+            SpringTo { target: petIsland; prop: "height"; to: petIsland.hTo; dampingRatio: root.petOpen ? root.springDamping : 1 }
+            SpringTo { target: petIsland; prop: "rCap"; to: root.petOpen ? 28 : 40; dampingRatio: 1 }
+            Behavior on color { ColorAnimation { duration: 220 } }
+
+            Specular { visible: root.petOpen }
+
+            // DOT — the pet, ringed by the slowest task that can be measured. No
+            // ring means nothing measurable is running, not that nothing is.
+            Item {
+                anchors.fill: parent
+                property bool shown: !root.petOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
+                ProgressRing { anchors.fill: parent; visible: root.ai.pct >= 0; value: root.ai.pct }
+                Pet {
+                    id: petDot
+                    anchors.centerIn: parent
+                    size: 2; dpr: root.devicePixelRatio
+                    mood: root.ai.mood
+                    color: mood === "ask" ? root.accent : mood === "work" ? root.pillText : root.pillDim
+                }
+            }
+
+            // PANEL — every agent at work, and what each has running.
+            ColumnLayout {
+                id: petCol
+                anchors { top: parent.top; left: parent.left; right: parent.right; margins: 14 }
+                property bool shown: root.petOpen
+                property real fade: shown ? 1 : 0
+                FadeBehavior on fade { }
+                opacity: fade; visible: fade > 0; enabled: shown
+                spacing: 10
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 4; Layout.rightMargin: 4
+                    spacing: 12
+                    Pet {
+                        size: 3; dpr: root.devicePixelRatio
+                        mood: root.ai.mood
+                        color: mood === "ask" ? root.accent : root.text1
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+                        Text {
+                            Layout.fillWidth: true; elide: Text.ElideRight
+                            readonly property int n: root.ai.rows.filter(function(r) { return r.state === "busy" || r.state === "waiting" }).length
+                            text: root.ai.mood === "ask" ? "Waiting for you" : n > 0 ? n + (n === 1 ? " agent working" : " agents working") : "Nothing running"
+                            color: root.text1; font.family: root.fam; font.pixelSize: 13; font.weight: Font.DemiBold
+                        }
+                        Text {
+                            Layout.fillWidth: true; elide: Text.ElideRight
+                            text: root.ai.eta >= 0 ? "Longest download or build: " + root.span(root.ai.eta) + " left"
+                                : root.ai.mood === "sleep" ? "Claude, Codex and Hermes show up here" : "Nothing with a measurable end"
+                            color: root.text2; font.family: root.fam; font.pixelSize: 11
+                        }
+                    }
+                }
+
+                // By index, so a new reading updates the rows instead of rebuilding them.
+                Repeater {
+                    model: Math.min(6, root.ai.rows.length)
+                    Module {
+                        id: aiRow
+                        required property int index
+                        readonly property var r: root.ai.rows[index] || ({ tasks: [] })
+                        hoverable: false
+                        Layout.fillWidth: true
+                        implicitHeight: aiRowCol.implicitHeight + 20
+                        radius: 14
+                        ColumnLayout {
+                            id: aiRowCol
+                            anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: 10; leftMargin: 12; rightMargin: 12 }
+                            spacing: 2
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Text { Layout.fillWidth: true; text: aiRow.r.name || ""; color: root.text1; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                                Text {
+                                    readonly property string st: aiRow.r.state || ""
+                                    text: st === "ask" ? "Needs you" : st === "done" ? "Done" : st === "failed" ? "Failed" : st === "busy" ? root.ago(aiRow.r.since) : ""
+                                    color: st === "ask" ? root.accent : st === "failed" ? root.danger : root.text2
+                                    font.family: root.fam; font.pixelSize: 11; font.weight: st === "ask" ? Font.DemiBold : Font.Normal
+                                }
+                            }
+                            Text { Layout.fillWidth: true; visible: text !== ""; text: aiRow.r.detail || ""; color: root.text2; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideRight }
+
+                            Repeater {
+                                model: Math.min(4, aiRow.r.tasks.length)
+                                ColumnLayout {
+                                    id: aiTask
+                                    required property int index
+                                    readonly property var t: aiRow.r.tasks[index] || ({})
+                                    readonly property bool measured: t.pct !== undefined
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 6
+                                    spacing: 4
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        Text { Layout.fillWidth: true; text: aiTask.t.label || ""; color: root.text1; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideRight }
+                                        Text {
+                                            text: aiTask.measured && aiTask.t.eta >= 0 ? root.span(aiTask.t.eta) + " left" : root.ago(aiTask.t.since)
+                                            color: aiTask.measured && aiTask.t.eta >= 0 ? root.text1 : root.text2
+                                            font.family: root.fam; font.pixelSize: 11
+                                        }
+                                    }
+                                    Rectangle {
+                                        visible: aiTask.measured
+                                        Layout.fillWidth: true; implicitHeight: 4; radius: 2; color: root.track
+                                        Rectangle {
+                                            height: parent.height; radius: 2; color: root.accent
+                                            width: parent.width * (aiTask.t.pct || 0)
+                                            Behavior on width { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+                                        }
+                                    }
+                                    Text {
+                                        visible: aiTask.measured
+                                        Layout.fillWidth: true; elide: Text.ElideRight
+                                        text: Math.floor((aiTask.t.pct || 0) * 100) + "%" + (aiTask.t.note ? " · " + aiTask.t.note : "")
+                                        color: root.text2; font.family: root.fam; font.pixelSize: 10
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HoverHandler { id: petHover; onHoveredChanged: root.hoverChanged("pet", hovered) }
+            MouseArea {
+                anchors.fill: parent
+                z: -2
+                onClicked: root.openIsland(root.petOpen ? "" : "pet")
             }
         }
     }

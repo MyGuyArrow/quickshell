@@ -12,7 +12,7 @@ One user: Arjun, on his ASUS ROG Zephyrus G16 running Omarchy (Arch + Hyprland).
 
 ## Product Purpose
 
-Three top-of-screen surfaces that replace the Omarchy bar, OSD and panels. Collapsed they are a media dot, a Dynamic Island pill (workspaces, clock, tray) and a dot fusing battery with connectivity. Each grows on hover into its own panel: the player on the left, the time with the month, the weather and the keep-awake switch in the middle, and the machine's hardware on the right — Wi‑Fi, Bluetooth, audio devices, screen and keyboard brightness, fan profile, lid LEDs, refresh rate, dGPU power and power actions. Success is that nothing he used to reach through the bar needs another window.
+Three top-of-screen surfaces that replace the Omarchy bar, OSD and panels. Collapsed they are a media dot, a Dynamic Island pill (workspaces, clock, tray) and a dot fusing battery with connectivity. Each grows on hover into its own panel: the player on the left, the time with the month, the weather and the keep-awake switch in the middle, and the machine's hardware on the right — Wi‑Fi, Bluetooth, audio devices, screen and keyboard brightness, fan profile, lid LEDs, refresh rate, dGPU power and power actions. A fourth, apart from them in the right-hand corner, is a pet that shows whether his AI agents are working, waiting for him or done, and how long their downloads and builds have left. Success is that nothing he used to reach through the bar needs another window.
 
 ## Positioning
 
