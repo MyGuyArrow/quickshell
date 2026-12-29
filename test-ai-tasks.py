@@ -94,7 +94,7 @@ codexlog = open(put(f".codex/sessions/rollout-2026-12-29T00-38-01-{sid}.jsonl",
                     event(90, "response_item", type="message", role="user", content=[{"text": "<environment>"}]) +
                     event(90, "response_item", type="message", role="user", content=[{"text": "Fix the build"}]) +
                     event(90, "event_msg", type="task_started")), "a")
-ai.seen["procs"] = [(str(os.getpid()), ["/usr/bin/codex"])]
+ai.seen["procs"] = [(str(os.getpid()), "codex", ["/usr/bin/codex"])]
 row = lambda who: next(r for r in session("idle")["rows"] if r["who"].startswith(who))
 r = row("Codex")
 assert (r["name"], r["who"], r["state"]) == ("Fix the build", "Codex · gpt-x", "busy") and time.time() * 1000 - r["since"] > 80_000
@@ -115,10 +115,13 @@ db.execute("create table sessions (id, title, model, billing_base_url, source, s
 db.execute("create table messages (id integer primary key, session_id, role, finish_reason, timestamp, content, tool_name)")
 db.execute("insert into sessions values ('h1', 'Tidy up', 'qwen', 'http://127.0.0.1:8092/v1', 'cli', 1, null)")
 say = lambda role, finish, text, tool=None: db.execute("insert into messages values (null, 'h1', ?, ?, ?, ?, ?)", (role, finish, time.time(), text, tool))
+ai.seen["procs"] = [("1", "hermes", ["python3", "-I", "-c", "import os"]), ("2", "hermes", ["python3", "-m", "hermes_cli.main", "gateway", "run"])]
+put(".hermes/config.yaml", "model:\n  default: qwen\n  base_url: http://127.0.0.1:8092/v1\nproviders:\n  x:\n    base_url: http://elsewhere\n")
+assert (row("Hermes")["who"], row("Hermes")["state"]) == ("Hermes · qwen, on this laptop", "idle")      # nothing said yet
 say("user", None, "tidy up")
-ai.seen["procs"] = [("1", ["python", "/x/hermes", "update"])]
+ai.seen["procs"] = [("1", "hermes", ["python3", "-c", "import os", "update"])]
 assert not [r for r in session("idle")["rows"] if "Hermes" in r["who"]]      # updating is not an open session
-ai.seen["procs"] = [("1", ["python", "/x/hermes"])]
+ai.seen["procs"] = [("1", "hermes", ["python3", "-I", "-c", "import os"])]
 assert (row("Hermes")["who"], row("Hermes")["state"]) == ("Hermes · qwen, on this laptop", "busy")
 say("assistant", "tool_calls", "")
 say("tool", None, "ok", "terminal")

@@ -117,13 +117,15 @@ def percent(path):
 
 
 def processes():
-    """Command lines of everything running, by pid."""
+    """Everything running that has a command line: pid, name, arguments."""
     for path in glob.glob("/proc/[0-9]*/cmdline"):
         try:
-            with open(path) as f:
-                yield path.split("/")[2], f.read().split("\0")[:-1]
+            with open(path) as f, open(path[:-7] + "comm") as c:
+                argv, name = f.read().split("\0")[:-1], c.read().strip()
         except (OSError, UnicodeDecodeError):
-            pass
+            continue
+        if argv:
+            yield path.split("/")[2], name, argv
 
 
 def turn(now, busy, start, end, said, title, who, stuck=False):
@@ -281,7 +283,7 @@ def panes(now):
     """Every agent herdr can see in its panes, asked for every five seconds."""
     if now - seen["at"] > 5:
         seen["at"] = now
-        seen["procs"] = [(pid, argv) for pid, argv in processes() if argv]
+        seen["procs"] = [*processes()]
         if not shutil.which("herdr"):
             return seen["list"]
         try:
@@ -307,8 +309,8 @@ logs = {}        # a Codex session's log -> what has been read of it so far
 def codex(now, procs, stuck):
     """Codex keeps the log of each open session open, so its files say which are live."""
     paths = set()
-    for pid, argv in procs:
-        if os.path.basename(argv[0]) == "codex":
+    for pid, name, _ in procs:
+        if name == "codex":
             for fd in glob.glob(f"/proc/{pid}/fd/*"):
                 try:
                     paths.add(os.readlink(fd))
@@ -349,11 +351,30 @@ def codex(now, procs, stuck):
                    "Codex" + (f" · {g['model']}" if g["model"] else ""), sid in stuck)
 
 
+def on(model, url):
+    """"Hermes · qwen4, on this laptop"."""
+    here = ", on this laptop" if re.match(r"https?://(127\.|localhost)", url or "") else ""
+    return f"Hermes · {model}{here}" if model else "Hermes"
+
+
 def hermes(now, procs, stuck):
     """Hermes writes every message to a database: a turn is over when it ends on a reply."""
-    live = sum(1 for _, argv in procs if any(os.path.basename(a) == "hermes" for a in argv[:3])
-               and not {"update", "gateway", "config"} & set(argv))
-    if not live or not os.path.exists(HOME + "/.hermes/state.db"):
+    live = sum(1 for _, name, argv in procs if name == "hermes" and not {"update", "gateway", "config"} & set(argv))
+    if not live:
+        return
+    said = [*hermes_sessions(now, live, stuck)]
+    yield from said
+    if not said:        # open, and nothing said yet: it will use the model it is set to
+        try:
+            with open(HOME + "/.hermes/config.yaml") as f:
+                conf = dict(re.findall(r"^  (default|base_url): *['\"]?([^'\"\s]+)", f.read().split("\nmodel:\n")[-1].split("\nproviders:")[0], re.M))
+        except OSError:
+            conf = {}
+        yield turn(now, False, None, 0, "", "Hermes", on(conf.get("default"), conf.get("base_url")))
+
+
+def hermes_sessions(now, live, stuck):
+    if not os.path.exists(HOME + "/.hermes/state.db"):
         return
     try:
         db = sqlite3.connect(f"file:{HOME}/.hermes/state.db?mode=ro", uri=True, timeout=1)
@@ -370,9 +391,7 @@ def hermes(now, procs, stuck):
                 role, finish, at, content, tool = last
                 over = role == "assistant" and finish != "tool_calls"
                 said = content if over else f"Used {tool}" if tool else "Thinking"
-                where = ", on this laptop" if re.match(r"https?://(127\.|localhost)", url or "") else ""
-                yield turn(now, not over, asked[0], at if over else 0, said, title or asked[1],
-                           f"Hermes · {model}{where}" if model else "Hermes", sid in stuck)
+                yield turn(now, not over, asked[0], at if over else 0, said, title or asked[1], on(model, url), sid in stuck)
         finally:
             db.close()
     except sqlite3.Error:
