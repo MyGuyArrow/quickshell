@@ -3286,7 +3286,7 @@ PanelWindow {
                         Text {
                             Layout.fillWidth: true; elide: Text.ElideRight
                             text: root.ai.eta >= 0 ? "Longest download or build: " + root.span(root.ai.eta) + " left"
-                                : root.ai.mood === "sleep" ? "Claude, Codex and Hermes show up here" : "Nothing with a measurable end"
+                                : root.ai.mood === "sleep" ? (root.ai.rows.length > 0 ? "Everyone is idle" : "Claude, Codex and Hermes show up here") : "Nothing with a measurable end"
                             color: root.text2; font.family: root.fam; font.pixelSize: 11
                         }
                     }
@@ -3313,11 +3313,13 @@ PanelWindow {
                                 Text { Layout.fillWidth: true; text: aiRow.r.name || ""; color: root.text1; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold; elide: Text.ElideRight }
                                 Text {
                                     readonly property string st: aiRow.r.state || ""
-                                    text: st === "ask" ? "Needs you" : st === "done" ? "Done" : st === "failed" ? "Failed" : st === "busy" ? root.ago(aiRow.r.since) : ""
+                                    text: st === "ask" ? "Needs you" : st === "done" ? "Done" : st === "failed" ? "Failed" : st === "idle" ? "Idle" : st === "busy" ? root.ago(aiRow.r.since) : ""
                                     color: st === "ask" ? root.accent : st === "failed" ? root.danger : root.text2
                                     font.family: root.fam; font.pixelSize: 11; font.weight: st === "ask" ? Font.DemiBold : Font.Normal
                                 }
                             }
+                            // Which agent, on which model.
+                            Text { Layout.fillWidth: true; visible: text !== ""; text: aiRow.r.who || ""; color: root.text2; font.family: root.fam; font.pixelSize: 10; elide: Text.ElideRight }
                             Text { Layout.fillWidth: true; visible: text !== ""; text: aiRow.r.detail || ""; color: root.text2; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideRight }
 
                             Repeater {

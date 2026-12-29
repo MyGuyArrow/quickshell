@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,8 @@ sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("ai_tasks", HERE + "/ai-tasks")
 ai = importlib.util.module_from_spec(importlib.util.spec_from_loader("ai_tasks", loader))
 loader.exec_module(ai)
-ai.shutil.which = lambda name: None      # no herdr: only what is made up here
+ai.shutil.which = lambda name: None      # no herdr, no real agents: only what is made up here
+ai.processes = lambda: []
 
 
 def put(path, data):
@@ -66,12 +68,13 @@ assert ai.measure("cov", None, 0, None, "x") == {} == ai.measure("cov", None, 60
 assert ai.snapshot()["mood"] == "sleep"
 s = session("busy", {"state": "working", "detail": "**Reading** the `code`"})
 assert s["mood"] == "work" and s["rows"][0]["detail"] == "Reading the code"
-ai.others.update(at=time.time() + 60, list=[
+ai.seen.update(at=time.time() + 60, list=[
     {"agent": "claude", "agent_status": "blocked", "pane_id": "p1", "agent_session": {"value": "s1"}},
-    {"agent": "codex", "agent_status": "working", "pane_id": "p2", "terminal_title_stripped": "Fix it"}])
+    {"agent": "codex", "agent_status": "working", "pane_id": "p2", "terminal_title_stripped": "Fix it"},
+    {"agent": "pi", "agent_status": "idle", "pane_id": "p3", "terminal_title_stripped": "~"}])
 s = session("busy", {"state": "working"})
-assert [(r["name"], r["state"]) for r in s["rows"]] == [("A session", "ask"), ("Codex", "busy")]
-ai.others["list"] = []
+assert [(r["name"], r["state"]) for r in s["rows"]] == [("A session", "ask"), ("Fix it", "busy"), ("Pi", "idle")]
+ai.seen["list"] = []
 s = session("idle", {"state": "blocked", "tempo": "blocked", "needs": "Which port?"})
 assert s["mood"] == "ask" and s["rows"][0]["detail"] == "Which port?"
 s = session("idle", {"state": "working", "tempo": "blocked", "needs": ai.NOT_STARTED})
@@ -81,6 +84,48 @@ s = session("idle", {"state": "done", "tempo": "idle", "output": {"result": "Shi
 assert s["mood"] == "sleep" and (s["rows"][0]["state"], s["rows"][0]["detail"]) == ("done", "Shipped")
 s = session("idle", {"state": "done", "tempo": "idle", "updatedAt": "2020-01-01T00:00:00.000Z"})
 assert s["rows"] == []      # finished long ago
+
+# Codex: the log it holds open, read as it grows.
+stampz = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))
+event = lambda ago, kind, **b: json.dumps({"timestamp": stampz(ago), "type": kind, "payload": b}, separators=(",", ":")) + "\n"
+sid = "01a2bf3b-8e8b-7921-a673-ef6faffbf615"
+codexlog = open(put(f".codex/sessions/rollout-2026-12-29T00-38-01-{sid}.jsonl",
+                    event(90, "turn_context", model="gpt-x") +
+                    event(90, "response_item", type="message", role="user", content=[{"text": "<environment>"}]) +
+                    event(90, "response_item", type="message", role="user", content=[{"text": "Fix the build"}]) +
+                    event(90, "event_msg", type="task_started")), "a")
+ai.seen["procs"] = [(str(os.getpid()), ["/usr/bin/codex"])]
+row = lambda who: next(r for r in session("idle")["rows"] if r["who"].startswith(who))
+r = row("Codex")
+assert (r["name"], r["who"], r["state"]) == ("Fix the build", "Codex · gpt-x", "busy") and time.time() * 1000 - r["since"] > 80_000
+codexlog.write(event(1, "event_msg", type="task_complete", last_agent_message="Fixed.")[:40])
+codexlog.flush()
+assert row("Codex")["state"] == "busy"       # half a line is not read as one
+codexlog.write(event(1, "event_msg", type="task_complete", last_agent_message="Fixed.")[40:])
+codexlog.flush()
+assert (row("Codex")["state"], row("Codex")["detail"]) == ("done", "Fixed.")
+ai.seen["list"] = [{"agent": "codex", "agent_status": "blocked", "pane_id": "p2", "agent_session": {"value": sid}}]
+assert row("Codex")["state"] == "ask" and len([r for r in session("idle")["rows"] if "Codex" in r["who"]]) == 1
+ai.seen["list"] = []
+
+# Hermes: its database, on a model running here.
+os.makedirs(home + "/.hermes")
+db = sqlite3.connect(home + "/.hermes/state.db", isolation_level=None)
+db.execute("create table sessions (id, title, model, billing_base_url, source, started_at, ended_at)")
+db.execute("create table messages (id integer primary key, session_id, role, finish_reason, timestamp, content, tool_name)")
+db.execute("insert into sessions values ('h1', 'Tidy up', 'qwen', 'http://127.0.0.1:8092/v1', 'cli', 1, null)")
+say = lambda role, finish, text, tool=None: db.execute("insert into messages values (null, 'h1', ?, ?, ?, ?, ?)", (role, finish, time.time(), text, tool))
+say("user", None, "tidy up")
+ai.seen["procs"] = [("1", ["python", "/x/hermes", "update"])]
+assert not [r for r in session("idle")["rows"] if "Hermes" in r["who"]]      # updating is not an open session
+ai.seen["procs"] = [("1", ["python", "/x/hermes"])]
+assert (row("Hermes")["who"], row("Hermes")["state"]) == ("Hermes · qwen, on this laptop", "busy")
+say("assistant", "tool_calls", "")
+say("tool", None, "ok", "terminal")
+assert row("Hermes")["detail"] == "Used terminal"
+say("assistant", "stop", "All tidy")
+assert (row("Hermes")["state"], row("Hermes")["detail"]) == ("done", "All tidy")
+ai.seen["procs"] = []
 
 # A watched download, named after a background task, then finished and tidied away.
 part = put("part", "x" * 400)

@@ -6,8 +6,9 @@
                                     bar and a time. KEY is a background task's id,
                                     or any name; PATH may be a glob.
 
-Read from this machine only: Claude Code's own session and job files, the output
-of its background tasks, and `herdr agent list` for Codex, Hermes and the rest.
+Read from this machine only: Claude Code's session and job files and the output
+of its background tasks, Codex's session logs, Hermes's database, and
+`herdr agent list` for any other agent and for who is stopped at a question.
 
 A time left is given only for something that can be measured: a background task
 whose output prints a percentage that is seen to rise, or a file given to
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -114,6 +116,28 @@ def percent(path):
     return None
 
 
+def processes():
+    """Command lines of everything running, by pid."""
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path) as f:
+                yield path.split("/")[2], f.read().split("\0")[:-1]
+        except (OSError, UnicodeDecodeError):
+            pass
+
+
+def turn(now, busy, start, end, said, title, who, stuck=False):
+    """A row for an agent that works in turns: at it, just finished, or idle."""
+    row = {"name": line(title, 60), "who": who, "since": start and int(start * 1000), "tasks": []}
+    if stuck:
+        return {**row, "state": "ask", "detail": "Stopped at a question in its terminal"}
+    if busy:
+        return {**row, "state": "busy", "detail": line(said)}
+    if end and now - end < RECENT:
+        return {**row, "state": "done", "detail": line(said)}
+    return {**row, "state": "idle", "detail": ""}
+
+
 labels = {}      # task id -> (description, when it was looked up)
 
 
@@ -190,6 +214,24 @@ def watches():
     return {os.path.basename(p)[:-5]: load(p) for p in glob.glob(WATCH + "/*.json")}
 
 
+models = {}      # session -> (model, when it was looked up)
+
+
+def claude_model(sid, now):
+    """" · Opus 5.6": the model of its last reply, which /model can change midway."""
+    if now - models.get(sid, ("", 0))[1] > 30:
+        name = ""
+        for path in glob.glob(f"{CLAUDE}/projects/*/{sid}.jsonl"):
+            with open(path, "rb") as f:
+                f.seek(max(0, os.path.getsize(path) - 400_000))
+                m = re.findall(rb'"model":"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?\b', f.read())
+            if m:
+                family, major, minor = (x.decode() for x in m[-1])
+                name = f" · {family.capitalize()} {major}" + (f".{minor}" if minor else "")
+        models[sid] = (name, now)
+    return models[sid][0]
+
+
 ended = {}       # interactive session -> when it went quiet; they keep no job file
 was_busy = set()
 
@@ -208,7 +250,7 @@ def claude(now, watched, stuck):
             tasks.append({"label": line(label(sid, tid, f.get("label"))), "since": since,
                           **measure(tid, since and since / 1000, now, watched.pop(tid, None), out)})
         tasks.sort(key=lambda t: "pct" not in t)      # the panel shows four: measured ones first
-        row = {"name": line(s.get("name") or "Claude", 60), "tasks": tasks, "since": s.get("statusUpdatedAt")}
+        row = {"name": line(s.get("name") or "Claude", 60), "who": "Claude" + claude_model(sid, now), "tasks": tasks, "since": s.get("statusUpdatedAt")}
         needs = job.get("needs") if job.get("tempo") == "blocked" else None
         if sid in stuck or row["name"] in stuck:
             yield {**row, "state": "ask", "detail": "Stopped at a question in its terminal"}
@@ -232,55 +274,147 @@ def claude(now, watched, stuck):
             yield {**row, "state": "done", "detail": "Finished its turn"}
 
 
-others = {"at": 0, "list": [], "since": {}}
+seen = {"at": 0, "list": [], "procs": []}
 
 
 def panes(now):
     """Every agent herdr can see in its panes, asked for every five seconds."""
-    if now - others["at"] > 5 and shutil.which("herdr"):
-        others["at"] = now
+    if now - seen["at"] > 5:
+        seen["at"] = now
+        seen["procs"] = [(pid, argv) for pid, argv in processes() if argv]
+        if not shutil.which("herdr"):
+            return seen["list"]
         try:
             out = subprocess.run(["herdr", "agent", "list"], capture_output=True, text=True, timeout=3).stdout
-            others["list"] = json.loads(out)["result"]["agents"]
+            seen["list"] = json.loads(out)["result"]["agents"]
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
-            others["list"] = []
-    return others["list"]
+            seen["list"] = []
+    return seen["list"]
 
 
-def stuck_claudes(now):
-    """Claude's own files do not say it is stopped at a permission prompt; herdr does."""
+def stopped(now):
+    """Sessions stopped at a permission prompt. Only herdr can tell."""
     for a in panes(now):
-        if a.get("agent") == "claude" and a.get("agent_status") == "blocked":
+        if a.get("agent_status") == "blocked":
             yield (a.get("agent_session") or {}).get("value")
-            yield a.get("terminal_title_stripped")
+            if a.get("agent") == "claude":
+                yield a.get("terminal_title_stripped")
 
 
-def herdr(now):
-    """Agents other than Claude."""
+logs = {}        # a Codex session's log -> what has been read of it so far
+
+
+def codex(now, procs, stuck):
+    """Codex keeps the log of each open session open, so its files say which are live."""
+    paths = set()
+    for pid, argv in procs:
+        if os.path.basename(argv[0]) == "codex":
+            for fd in glob.glob(f"/proc/{pid}/fd/*"):
+                try:
+                    paths.add(os.readlink(fd))
+                except OSError:
+                    pass
+    for path in sorted(p for p in paths if "/rollout-" in p and p.endswith(".jsonl")):
+        g = logs.setdefault(path, {"pos": 0, "model": "", "asked": "", "said": "", "start": 0, "end": 0})
+        try:
+            with open(path, "rb") as f:
+                f.seek(g["pos"])
+                new = f.read()
+        except OSError:
+            continue
+        new = new[:new.rfind(b"\n") + 1]        # leave a half-written line for next time
+        g["pos"] += len(new)
+        for l in new.splitlines():
+            if not re.search(rb'"(turn_context|task_started|task_complete|turn_aborted|agent_message|message)"', l[:300]):
+                continue
+            try:
+                e = json.loads(l)
+                b, kind = e["payload"], e["payload"].get("type")
+            except (ValueError, KeyError, AttributeError):
+                continue
+            if e.get("type") == "turn_context":
+                g["model"] = b.get("model") or g["model"]
+            elif kind == "task_started":
+                g.update(start=ms(e.get("timestamp")) / 1000, end=0, said="")
+            elif kind in ("task_complete", "turn_aborted"):
+                g.update(end=ms(e.get("timestamp")) / 1000, said=b.get("last_agent_message") or "Stopped")
+            elif kind == "agent_message":
+                g["said"] = b.get("message") or g["said"]
+            elif kind == "message" and b.get("role") == "user":
+                text = " ".join(c.get("text", "") for c in b.get("content") or [] if isinstance(c, dict))
+                if text.strip() and text.lstrip()[0] not in "<#":      # those are its own context, not a prompt
+                    g["asked"] = text
+        sid = path[-42:-6]
+        yield turn(now, g["start"] and not g["end"], g["start"], g["end"], g["said"] or "Working", g["asked"] or "Codex",
+                   "Codex" + (f" · {g['model']}" if g["model"] else ""), sid in stuck)
+
+
+def hermes(now, procs, stuck):
+    """Hermes writes every message to a database: a turn is over when it ends on a reply."""
+    live = sum(1 for _, argv in procs if any(os.path.basename(a) == "hermes" for a in argv[:3])
+               and not {"update", "gateway", "config"} & set(argv))
+    if not live or not os.path.exists(HOME + "/.hermes/state.db"):
+        return
+    try:
+        db = sqlite3.connect(f"file:{HOME}/.hermes/state.db?mode=ro", uri=True, timeout=1)
+        try:
+            rows = db.execute("select id, title, model, billing_base_url from sessions where ended_at is null "
+                              "and source not in ('telegram', 'cron') order by started_at desc limit ?", (live,)).fetchall()
+            for sid, title, model, url in rows:
+                last = db.execute("select role, finish_reason, timestamp, content, tool_name from messages "
+                                  "where session_id = ? order by id desc limit 1", (sid,)).fetchone()
+                asked = db.execute("select timestamp, content from messages where session_id = ? and role = 'user' "
+                                   "order by id desc limit 1", (sid,)).fetchone()
+                if not last or not asked:
+                    continue
+                role, finish, at, content, tool = last
+                over = role == "assistant" and finish != "tool_calls"
+                said = content if over else f"Used {tool}" if tool else "Thinking"
+                where = ", on this laptop" if re.match(r"https?://(127\.|localhost)", url or "") else ""
+                yield turn(now, not over, asked[0], at if over else 0, said, title or asked[1],
+                           f"Hermes · {model}{where}" if model else "Hermes", sid in stuck)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return
+
+
+others = {}      # pane -> when it was first seen working
+
+
+def herdr(now, known):
+    """Any other agent, which only herdr knows about, and those yet to be spoken to."""
     for a in panes(now):
-        state = {"working": "busy", "blocked": "ask"}.get(a.get("agent_status"))
-        if a.get("agent") in (None, "claude"):
+        kind, state = a.get("agent"), a.get("agent_status")
+        if not kind or kind == "claude" or kind in known:
             continue
-        if not state:
-            others["since"].pop(a["pane_id"], None)
-            continue
-        since = others["since"].setdefault(a["pane_id"], int(now * 1000))
-        yield {"name": a["agent"].capitalize(), "state": state, "since": since, "tasks": [],
-               "detail": line(a.get("terminal_title_stripped") or "Working")}
+        if state != "working":
+            others.pop(a["pane_id"], None)
+        busy = state == "working"
+        yield turn(now, busy, others.setdefault(a["pane_id"], now) if busy else None, 0, "Working",
+                   a.get("terminal_title_stripped") if busy else kind.capitalize(), kind.capitalize() if busy else "", state == "blocked")
 
 
 def snapshot():
     now, watched = time.time(), watches()
-    rows = [*claude(now, watched, set(stuck_claudes(now))), *herdr(now)]
+    stuck = set(stopped(now)) - {None}
+    rows = [*claude(now, watched, stuck)]
+    known = set()
+    for kind, read in (("codex", codex), ("hermes", hermes)):
+        found = [*read(now, seen["procs"], stuck)]
+        rows += found
+        if found:
+            known.add(kind)
+    rows += herdr(now, known)
     for key, w in watched.items():          # given to `watch` but not one of Claude's tasks
         t = tracks.get(key)
         m = measure(key, None, now, w, "") if w.get("total") and w.get("path") else {}
         if m.get("pct", 1) >= 1 or (t and now - t.s[-1][0] > RECENT):
             os.path.exists(f"{WATCH}/{key}.json") and os.unlink(f"{WATCH}/{key}.json")
             continue
-        rows.append({"name": key, "state": "waiting", "detail": "", "since": w.get("since"),
+        rows.append({"name": key, "who": "", "state": "waiting", "detail": "", "since": w.get("since"),
                      "tasks": [{"label": "Downloading", "since": w.get("since"), **m}]})
-    order = ["ask", "busy", "waiting", "failed", "done"]
+    order = ["ask", "busy", "waiting", "failed", "done", "idle"]
     rows.sort(key=lambda r: order.index(r["state"]))
     timed = [t for r in rows for t in r["tasks"] if "pct" in t]
     slowest = max(timed, key=lambda t: t["eta"], default={})
@@ -305,7 +439,7 @@ def main():
         if out != last:
             print(out, flush=True)
             last = out
-        time.sleep(2 if snap["rows"] else 4)
+        time.sleep(4 if snap["mood"] == "sleep" else 2)
 
 
 if __name__ == "__main__":
